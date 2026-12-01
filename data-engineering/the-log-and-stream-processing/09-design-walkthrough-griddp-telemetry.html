@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Design Walkthrough: GridDP Telemetry — The Log and Stream Processing</title>
+<!-- HEAD:seo -->
+<meta name="description" content="Four thousand eight hundred GPUs into Kafka, Flink and Iceberg: the decisions, the numbers, and how to talk through them in a design interview.">
+<link rel="canonical" href="https://christopherm.xyz/data-engineering/the-log-and-stream-processing/09-design-walkthrough-griddp-telemetry">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Design Walkthrough: GridDP Telemetry — The Log and Stream Processing">
+<meta property="og:description" content="Four thousand eight hundred GPUs into Kafka, Flink and Iceberg: the decisions, the numbers, and how to talk through them in a design interview.">
+<meta property="og:url" content="https://christopherm.xyz/data-engineering/the-log-and-stream-processing/09-design-walkthrough-griddp-telemetry">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#brief">The brief</a>
+    <a href="#numbers">The numbers</a>
+    <a href="#topology">The topology</a>
+    <a href="#decisions">Decisions and their reasons</a>
+    <a href="#drills">Failure drills</a>
+    <a href="#talk-track">Saying it in forty minutes</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="08-batch-is-a-special-case.html">← Previous: Batch Is a Special Case</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section D · Putting it together</span>
+  <h1>Design Walkthrough: GridDP Telemetry</h1>
+  <p class="subtitle">Four thousand eight hundred GPUs into Kafka, Flink and Iceberg: the decisions, the numbers, and how to talk through them in a design interview.</p>
+</header>
+
+<section id="brief">
+  <h2>The brief</h2>
+  <p>Design the pipeline that takes GridDP's GPU telemetry from 600 servers to three consumers: alerting within a minute, a lakehouse table within two minutes for dashboards and ad hoc queries, and an hourly utilisation aggregate that billing can trust by the next morning. Sites lose connectivity for up to an hour a few times a month. The team is four engineers who already run Kafka and a Flink cluster for the orders pipeline. Budget is not the constraint; operational load is.</p>
+  <p>Everything below is the guide's content applied in order. The talk-track for a design interview is the same sequence: state the numbers, draw the log, place the consumers, then take the hard questions in the order time, duplicates, recovery.</p>
+</section>
+
+<section id="numbers">
+  <h2>The numbers</h2>
+  <table>
+    <thead><tr><th>Quantity</th><th>Value</th><th>Derived from</th></tr></thead>
+    <tbody>
+      <tr><td>Records</td><td>4,800 GPUs × 1 per 10 s = 480/s, 41.5 M/day</td><td>Fleet size, sampling interval</td></tr>
+      <tr><td>Bytes</td><td>~300 B each: ~150 KB/s, ~13 GB/day uncompressed</td><td>Field count; ~2 GB/day in Parquet</td></tr>
+      <tr><td>Burst after an outage</td><td>An hour of one site buffered: 1,600 GPUs × 360 readings = 576,000 records arriving in a minute or two</td><td>Outage length × site share</td></tr>
+      <tr><td>Keys in state</td><td>4,800 (one per GPU)</td><td>Windows keyed by serial</td></tr>
+      <tr><td>Log retention</td><td>7 days, ~90 GB per replica for 24 partitions</td><td>Backfill window needed without touching the lake</td></tr>
+    </tbody>
+  </table>
+  <p>The rate is small. The burst is the number that shapes the design: a job sized for 480 records a second meets 10,000 a second for a minute after every outage, with event times an hour old.</p>
+</section>
+
+<section id="topology">
+  <h2>The topology</h2>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 360" role="img" aria-label="GridDP telemetry: agents to a 24-partition topic, one Flink job with alerting, raw and aggregate branches into Kafka and Iceberg, and a nightly batch recomputation"><defs><marker id="griddp-pipeline-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="20" y="150" width="100" height="60" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="70.0" y="170" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="70.0" dy="0">agents</tspan></text><text x="70.0" y="186" text-anchor="middle" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="70.0" dy="0">600 servers</tspan><tspan x="70.0" dy="11.88">1 h buffer</tspan></text><rect x="160" y="150" width="120" height="60" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="220.0" y="170" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="220.0" dy="0">gpu.telemetry</tspan></text><text x="220.0" y="186" text-anchor="middle" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="220.0" dy="0">24 partitions</tspan><tspan x="220.0" dy="11.88">key = serial</tspan></text><line x1="124.0" y1="180.0" x2="155.0" y2="180.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#griddp-pipeline-ah)"/><text x="139.5" y="166" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="139.5" dy="0">480/s</tspan></text><rect x="320" y="30" width="260" height="300" rx="8" style="fill:transparent;stroke:var(--border-strong);stroke-width:1" stroke-dasharray="4 3"/><text x="450" y="50" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="450" dy="0">one Flink job · 1-min checkpoints</tspan></text><rect x="340" y="70" width="220" height="54" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="450.0" y="90" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="450.0" dy="0">alerting</tspan></text><text x="450.0" y="106" text-anchor="middle" font-size="9" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="450.0" dy="0">1-min windows · wm 30 s · no lateness</tspan></text><rect x="340" y="150" width="220" height="54" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="450.0" y="170" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="450.0" dy="0">raw writer</tspan></text><text x="450.0" y="186" text-anchor="middle" font-size="9" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="450.0" dy="0">every record · commit per checkpoint</tspan></text><rect x="340" y="230" width="220" height="54" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="450.0" y="250" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="450.0" dy="0">hourly aggregate</tspan></text><text x="450.0" y="266" text-anchor="middle" font-size="9" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="450.0" dy="0">wm 10 min · 6 h lateness · retractions</tspan></text><line x1="283.8" y1="157.0" x2="370.5" y2="125.7" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#griddp-pipeline-ah)"/><line x1="284.0" y1="179.2" x2="335.0" y2="178.5" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#griddp-pipeline-ah)"/><line x1="283.8" y1="201.4" x2="364.6" y2="228.4" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#griddp-pipeline-ah)"/><rect x="610" y="74" width="100" height="46" rx="5" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.6"/><text x="660.0" y="94" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="660.0" dy="0">alerts topic</tspan></text><text x="660.0" y="110" text-anchor="middle" font-size="9" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="660.0" dy="0">txn sink</tspan></text><rect x="610" y="154" width="100" height="46" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="660.0" y="174" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="660.0" dy="0">raw table</tspan></text><text x="660.0" y="190" text-anchor="middle" font-size="9" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="660.0" dy="0">Iceberg · by hour</tspan></text><rect x="610" y="234" width="100" height="46" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="660.0" y="254" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="660.0" dy="0">utilisation</tspan></text><text x="660.0" y="270" text-anchor="middle" font-size="9" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="660.0" dy="0">upsert (serial, hour)</tspan></text><line x1="564.0" y1="97.0" x2="605.0" y2="97.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#griddp-pipeline-ah)"/><line x1="564.0" y1="177.0" x2="605.0" y2="177.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#griddp-pipeline-ah)"/><line x1="564.0" y1="257.0" x2="605.0" y2="257.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#griddp-pipeline-ah)"/><rect x="430" y="300" width="150" height="40" rx="5" style="fill:transparent;stroke:var(--border-strong);stroke-width:1.2"/><text x="505.0" y="323.78" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="505.0" dy="0">nightly recompute</tspan></text><path d="M 660 200 L 660 320 L 584 320" style="fill:none;stroke:var(--border-strong);stroke-width:1.2" stroke-dasharray="3 3" marker-end="url(#griddp-pipeline-ah)"/><path d="M 660 280 L 660 300" style="fill:none;stroke:var(--border-strong);stroke-width:1.2"/><path d="M 580 312 C 600 300, 650 290, 660 282" style="fill:none;stroke:var(--border-strong);stroke-width:1.2" stroke-dasharray="3 3" marker-end="url(#griddp-pipeline-ah)"/><text x="450" y="352" text-anchor="middle" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="450" dy="0">same transformation as the aggregate branch, bounded input, overwrites differing hours</tspan></text></svg><figcaption>Agents produce to a 24-partition topic keyed by serial. One Flink job runs three branches: alerting with a tight watermark to a Kafka alerts topic; a raw writer to an Iceberg changelog table committed per checkpoint; an hourly aggregate with long allowed lateness to an upserted Iceberg table, with a nightly batch recomputation for hours that exceeded it.</figcaption></figure>
+  <ol>
+    <li><strong>Producers.</strong> The agent on each server produces to <code>gpu.telemetry</code> with the GPU serial as key, the agent's clock as event time, <code>acks=1</code>, idempotence on, and a local buffer of one hour. 24 partitions. A lost reading is replaced ten seconds later; a lost hour after an outage is not, hence the buffer.</li>
+    <li><strong>Alerting branch.</strong> Flink, event-time one-minute windows per serial, watermark delay 30 seconds, idle-source detection on (an offline site must not stall everyone's windows), no allowed lateness: an alert on data from the outage hour is noise, and the outage itself is a separate alert from the idle detection. Output to a Kafka topic with the transactional sink, since the alert consumer cannot deduplicate.</li>
+    <li><strong>Raw branch.</strong> Every record written to the Iceberg changelog table, partitioned by hour of event time, through the Iceberg sink committing once per one-minute checkpoint. Writers shuffled by partition value so each task owns one hour's files. Idempotent by key (serial, event time) if anything upstream replays. Hourly compaction of the closed hour, from the table formats guide.</li>
+    <li><strong>Aggregate branch.</strong> Hourly windows per serial, watermark delay ten minutes, allowed lateness six hours, accumulating with retractions, upserted into the utilisation table keyed by (serial, hour). Late records within six hours update the row; the sink is idempotent so transactions are not needed.</li>
+    <li><strong>Reconciliation.</strong> A nightly batch job reads the raw table for yesterday, recomputes every hour, and overwrites the utilisation partitions whose values differ. This catches records later than six hours and any window the stream got wrong. It is the same transformation as the aggregate branch, run as a bounded job with partition overwrite.</li>
+  </ol>
+  <p>Checkpoints every minute with RocksDB and incremental uploads; the state is under a gigabyte. One job rather than three because the branches share the source and the operational load is per job; the cost is that a failure in one branch restarts all three, which the team accepts.</p>
+</section>
+
+<section id="decisions">
+  <h2>Decisions and their reasons</h2>
+  <table>
+    <thead><tr><th>Decision</th><th>Reason</th><th>Chapter</th></tr></thead>
+    <tbody>
+      <tr><td>One topic keyed by serial, 24 partitions</td><td>Per-GPU order is all the order needed; 24 leaves room for 3× fleet growth and matches the job's parallelism</td><td><a href="02-partitions-keys-and-consumers.html">02</a></td></tr>
+      <tr><td>Agents buffer an hour; producer <code>acks=1</code></td><td>Loss of one reading is harmless; loss of an outage hour is not</td><td><a href="02-partitions-keys-and-consumers.html">02</a></td></tr>
+      <tr><td>Two watermark delays, 30 s and 10 min, over one stream</td><td>Alerting and billing trade completeness against latency differently</td><td><a href="04-time-watermarks-and-windows.html">04</a></td></tr>
+      <tr><td>Idle-source detection on</td><td>A site outage must not stall the job's watermark</td><td><a href="04-time-watermarks-and-windows.html">04</a></td></tr>
+      <tr><td>Transactional Kafka sink for alerts, idempotent Iceberg sinks for tables</td><td>The alert consumer cannot deduplicate; the tables are keyed</td><td><a href="05-delivery-guarantees.html">05</a>, <a href="07-end-to-end-exactly-once.html">07</a></td></tr>
+      <tr><td>One-minute checkpoints, incremental</td><td>Bounds replay to a minute and sets the table commit cadence; state is small</td><td><a href="06-state-and-checkpoints.html">06</a></td></tr>
+      <tr><td>Nightly batch recomputation from the raw table</td><td>Converges billing to exact beyond the six-hour lateness; same transformation, bounded input</td><td><a href="08-batch-is-a-special-case.html">08</a></td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="drills">
+  <h2>Failure drills</h2>
+  <p>The interviewer's follow-ups are failures. Answer each by naming the mechanism, not by reassurance.</p>
+  <ul>
+    <li><strong>Reno loses its uplink for forty minutes.</strong> Agents buffer. Idle detection removes Reno's partitions from the watermark; alerting for other sites continues; an "idle source" alert fires. On reconnect 400,000 records arrive with event times up to forty minutes old. Alerting drops them as late (correct). The raw branch writes them into the right hour partitions. The aggregate branch, with six hours of allowed lateness, updates the affected hours with retractions. Nothing is lost; the dashboards for those hours were wrong for forty minutes and then right.</li>
+    <li><strong>The Flink job crashes between a checkpoint and the Iceberg commit.</strong> Recovery restores the committer's state and re-commits the same files. The alerts transaction is re-committed through its recorded id. Sources rewind to the checkpoint's offsets, at most a minute of replay. The aggregate sink's upserts overwrite themselves.</li>
+    <li><strong>The alert consumer sees an alert twice.</strong> Check whether it reads with <code>read_committed</code>. If not, it saw a pre-commit write and then the re-commit. If it does, check for a rebalance in the consumer group and the consumer's own commit timing.</li>
+    <li><strong>A bug in the utilisation logic is found after a week.</strong> Fix, deploy, and run the nightly recomputation over the week's partitions from the raw table; no Kafka replay needed. If the bug was in the raw branch, replay the topic through a new job instance from seven days back, Kappa-style, into a new table, then swap.</li>
+    <li><strong>Checkpoints start taking five minutes.</strong> Look for alignment stalls on the aggregate branch after a burst; enable unaligned checkpoints or raise parallelism. Check the Kafka transaction timeout is above the worst checkpoint plus recovery, or the alerts for that interval will be aborted, not duplicated.</li>
+  </ul>
+</section>
+
+<section id="talk-track">
+  <h2>Saying it in forty minutes</h2>
+  <p>Five minutes on numbers and the burst. Five on the topic and key. Ten on the topology, drawn, with the three branches and their different watermark settings; this is where the interviewer learns you understand time. Ten on duplicates and recovery: which sinks are idempotent, which are transactional, what a checkpoint restores. Five on the batch reconciliation and why it is the same code. Five for the drills they choose. If you are short of time, cut the topology detail before you cut the recovery discussion; a candidate who can explain what happens when the job dies has shown more than one who can list connectors.</p>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>Which single number shapes the design more than the steady-state rate, and why?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>The post-outage burst: half a million records with hour-old event times arriving in a minute. It sets the sizing, the watermark and lateness choices, and the buffer on the agents. See <a href="#numbers">the numbers</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why do the alerting and aggregate branches use different watermark delays on the same stream?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Alerting needs latency and tolerates dropping late data; billing needs completeness and tolerates refinement for hours. One setting cannot serve both. See <a href="#topology">the topology</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why is the alerts sink transactional while the table sinks are not?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>The alert consumer cannot deduplicate, so writes must be hidden until the checkpoint commits. The tables are keyed and upserted, so replayed writes overwrite themselves. See <a href="#decisions">decisions</a>.</p></div></details>
+    </li>
+    <li>
+      <p>A logic bug is found in the aggregate after a week. What is the reprocessing path and why does it not touch Kafka?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Run the nightly recomputation over the week's partitions from the raw table, which has the complete input and longer retention than the log. Kafka replay is needed only if the raw branch itself was wrong. See <a href="#drills">drills</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>Size from the burst, not the average. Key for the order you need. Put every consumer on the log with its own offset.</li>
+    <li>One stream, several windowing designs: each consumer's latency and completeness needs set its watermark, lateness and trigger.</li>
+    <li>Idempotent sinks where results are keyed, transactional sinks where they are not, checkpoints that bound replay, and a batch recomputation that is the same transformation over the raw table.</li>
+  </ul>
+  <p>The tables this pipeline writes have their own mechanics: the <a href="../../data-platform/open-table-formats-internals/index.html">Open Table Formats</a> guide covers the commit, the compaction and the deletes on the other side of the sink.</p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/event-time/generating_watermarks/" target="_blank" rel="noopener"><strong>Generating Watermarks</strong></a> — Apache Flink documentation. Bounded out-of-orderness strategies, per-partition watermarks and idleness.</li>
+    <li><a href="https://iceberg.apache.org/docs/latest/flink-writes/" target="_blank" rel="noopener"><strong>Flink Writes</strong></a> — Apache Iceberg documentation. The sink used by the raw and aggregate branches, upsert mode and commit-per-checkpoint.</li>
+    <li><a href="https://nightlies.apache.org/flink/flink-docs-stable/docs/ops/state/checkpoints/" target="_blank" rel="noopener"><strong>Checkpoints</strong></a> — Apache Flink documentation. Checkpoint storage, incremental checkpoints and unaligned checkpoints.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

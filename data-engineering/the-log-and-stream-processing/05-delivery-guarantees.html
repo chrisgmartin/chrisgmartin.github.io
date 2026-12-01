@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Delivery Guarantees — The Log and Stream Processing</title>
+<!-- HEAD:seo -->
+<meta name="description" content="At-most, at-least and exactly once; the idempotent producer, transactions, read_committed and zombie fencing, and what each costs.">
+<link rel="canonical" href="https://christopherm.xyz/data-engineering/the-log-and-stream-processing/05-delivery-guarantees">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Delivery Guarantees — The Log and Stream Processing">
+<meta property="og:description" content="At-most, at-least and exactly once; the idempotent producer, transactions, read_committed and zombie fencing, and what each costs.">
+<meta property="og:url" content="https://christopherm.xyz/data-engineering/the-log-and-stream-processing/05-delivery-guarantees">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#three">Three guarantees and where they break</a>
+    <a href="#idempotent">The idempotent producer</a>
+    <a href="#transactions">Transactions: atomic writes across partitions</a>
+    <a href="#read-committed">What the consumer sees</a>
+    <a href="#streams">Kafka Streams and the cost</a>
+    <a href="#meaning">What exactly-once means</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="04-time-watermarks-and-windows.html">← Previous: Time, Watermarks and Windows</a>
+    <a href="06-state-and-checkpoints.html">Next: State and Checkpoints →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section C · Correctness</span>
+  <h1>Delivery Guarantees</h1>
+  <p class="subtitle">At-most, at-least and exactly once; the idempotent producer, transactions, read_committed and zombie fencing, and what each costs.</p>
+</header>
+
+<section id="three">
+  <h2>Three guarantees and where they break</h2>
+  <p>A producer sends a record to a broker and waits for an acknowledgement. The acknowledgement can be lost on the way back even though the broker wrote the record. The producer's choice at that moment defines the guarantee. Give up: at-most-once, the record may be missing. Resend: at-least-once, the record may be written twice. There is no third choice at the network level, which is why "exactly-once delivery" is not a thing a network can do. The same fork exists on the consumer side, from <a href="02-partitions-keys-and-consumers.html">chapter 02</a>: commit the offset before or after processing.</p>
+  <p>What can be done is to make the second write, or the second processing, have no effect. Kafka 0.11 in 2017 added two mechanisms for this, described in the Confluent post by Neha Narkhede that this chapter follows and specified in KIP-98 and KIP-129. They are the reference design, and other systems' versions are variations on them.</p>
+</section>
+
+<section id="idempotent">
+  <h2>The idempotent producer</h2>
+  <p>With <code>enable.idempotence=true</code>, the broker assigns the producer a producer id when it connects, and the producer attaches to each batch a sequence number per partition, increasing by one per batch. The broker keeps the last sequence number it wrote for each producer id and partition. A batch arriving with a sequence number it has already written is a resend; the broker acknowledges it without writing it. A batch arriving with a sequence number more than one ahead is out of order (an earlier batch failed) and is rejected, which is what preserves order under retries with several requests in flight. The sequence number is stored in the log itself, so a new leader after failover has the same deduplication state as the old one.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 220" role="img" aria-label="A producer resends a batch whose acknowledgement was lost; the broker sees the same sequence number again and discards the duplicate"><defs><marker id="idempotent-producer-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="30" y="66" width="130" height="100" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="95.0" y="86" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="95.0" dy="0">producer</tspan></text><text x="95.0" y="102" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="95.0" dy="0">pid 42</tspan></text><rect x="560" y="66" width="130" height="100" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="625.0" y="86" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="625.0" dy="0">broker</tspan></text><text x="625.0" y="102" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="625.0" dy="0">last seq p3: 7</tspan></text><line x1="164" y1="84" x2="556" y2="84" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#idempotent-producer-ah)"/><text x="360" y="78" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="360" dy="0">batch seq 7 → written</tspan></text><line x1="556" y1="106" x2="400" y2="106" style="stroke:var(--border-strong);stroke-width:1.2" stroke-dasharray="3 3" marker-end="url(#idempotent-producer-ah)"/><text x="392" y="110" text-anchor="end" font-size="10.5" style="font-family:var(--sans);fill:var(--accent);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="392" dy="0">ack lost ✗</tspan></text><line x1="164" y1="130" x2="556" y2="130" style="stroke:var(--accent);stroke-width:1.2" marker-end="url(#idempotent-producer-ah)"/><text x="360" y="124" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--accent);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="360" dy="0">batch seq 7 again → duplicate, discard</tspan></text><line x1="556" y1="152" x2="164" y2="152" style="stroke:var(--secondary);stroke-width:1.2" marker-end="url(#idempotent-producer-ah)"/><text x="360" y="168" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--secondary);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="360" dy="0">ack ✓</tspan></text><text x="360" y="196" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="360" dy="0">sequence numbers live in the log, so a new leader deduplicates too · a restarted producer gets a new pid</tspan></text></svg><figcaption>A producer resends a batch whose acknowledgement was lost. The broker sees sequence number 7 again for that producer id and partition, discards the duplicate, and acknowledges.</figcaption></figure>
+  <p>The cost is a few numeric fields per batch and, the post reports, no measurable throughput loss; since Kafka 3.0 it is on by default. What it does not do is survive the producer: a restarted producer gets a new producer id, and a batch that was in flight when the old one died can be resent by the new one and written twice. That is the gap transactions close.</p>
+</section>
+
+<section id="transactions">
+  <h2>Transactions: atomic writes across partitions</h2>
+  <p>A stream processor's unit of work is read a batch from input partitions, write results to output partitions, commit the input offsets. For exactly-once the three must be atomic, and the offsets are themselves written to a Kafka topic, so the problem reduces to atomic writes across several partitions. Kafka transactions provide that.</p>
+  <p>The producer sets a <code>transactional.id</code>, a stable name that survives restarts. On start it registers with a transaction coordinator, a broker-side component that keeps per-producer transaction state in an internal, replicated transaction log topic. The producer then begins a transaction, writes records to any partitions, sends the consumed offsets to the coordinator as part of the same transaction, and commits. The coordinator writes a prepare record to its log, then writes a commit marker into every partition the transaction touched, then completes. A failure anywhere before the markers are written results in an abort marker instead.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 320" role="img" aria-label="A transactional producer registers with the coordinator, writes to two partitions and the offsets topic in one transaction, and the coordinator writes commit markers; read_committed consumers read to the last stable offset"><defs><marker id="transaction-flow-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="30" y="120" width="130" height="60" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="95.0" y="140" text-anchor="middle" font-size="11.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="95.0" dy="0">producer</tspan></text><text x="95.0" y="156" text-anchor="middle" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="95.0" dy="0">transactional.id = orders-1</tspan><tspan x="95.0" dy="11.88">epoch 3</tspan></text><rect x="300" y="20" width="160" height="50" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="380.0" y="40" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="380.0" dy="0">transaction coordinator</tspan></text><text x="380.0" y="56" text-anchor="middle" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="380.0" dy="0">transaction log topic</tspan></text><rect x="300" y="110" width="160" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="380.0" y="133.78" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="380.0" dy="0">output partition A</tspan></text><rect x="300" y="160" width="160" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="380.0" y="183.78" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="380.0" dy="0">output partition B</tspan></text><rect x="300" y="210" width="160" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="380.0" y="233.78" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="380.0" dy="0">__consumer_offsets</tspan></text><line x1="163.8" y1="124.7" x2="307.5" y2="71.7" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#transaction-flow-ah)"/><text x="235.6" y="84" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="235.6" dy="0">1 begin / 4 commit</tspan></text><line x1="164.0" y1="145.2" x2="295.0" y2="136.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#transaction-flow-ah)"/><text x="229.5" y="118" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="229.5" dy="0">2 write</tspan></text><line x1="164.0" y1="157.3" x2="295.0" y2="171.1" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#transaction-flow-ah)"/><text x="229.5" y="168.2" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="229.5" dy="0">2 write</tspan></text><line x1="163.9" y1="169.3" x2="303.9" y2="208.6" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#transaction-flow-ah)"/><text x="233.9" y="210" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="233.9" dy="0">3 send offsets</tspan></text><path d="M 448 70 L 448 108" style="fill:none;stroke:var(--accent);stroke-width:1.2" stroke-dasharray="2 2" marker-end="url(#transaction-flow-ah)"/><path d="M 448 70 L 448 158" style="fill:none;stroke:var(--accent);stroke-width:1.2" stroke-dasharray="2 2" marker-end="url(#transaction-flow-ah)"/><path d="M 448 70 L 448 208" style="fill:none;stroke:var(--accent);stroke-width:1.2" stroke-dasharray="2 2" marker-end="url(#transaction-flow-ah)"/><text x="470" y="92" text-anchor="start" font-size="10" style="font-family:var(--sans);fill:var(--accent);font-style:italic"><tspan x="470" dy="0">5 commit markers</tspan></text><rect x="540" y="130" width="150" height="60" rx="5" style="fill:transparent;stroke:var(--border-strong);stroke-width:1.2"/><text x="615.0" y="150" text-anchor="middle" font-size="11.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="615.0" dy="0">consumer</tspan></text><text x="615.0" y="166" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="615.0" dy="0">read_committed</tspan></text><line x1="464.0" y1="140.7" x2="535.0" y2="149.8" style="stroke:var(--border-strong);stroke-width:1.2" marker-end="url(#transaction-flow-ah)"/><line x1="464.0" y1="172.9" x2="535.0" y2="166.8" style="stroke:var(--border-strong);stroke-width:1.2" marker-end="url(#transaction-flow-ah)"/><text x="615" y="214" text-anchor="middle" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="615" dy="0">reads to the last stable offset:</tspan></text><text x="615" y="228" text-anchor="middle" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="615" dy="0">skips aborted, waits for open</tspan></text><text x="95" y="210" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="95" dy="0">older epoch → fenced</tspan></text><text x="360" y="300" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">offsets, outputs and (in Streams) changelog writes commit together or not at all</tspan></text></svg><figcaption>A transactional producer registers with the coordinator, writes to two output partitions and the offsets topic inside one transaction, and the coordinator writes commit markers into each partition. A consumer in read_committed mode reads only up to the last stable offset.</figcaption></figure>
+  <p>Two details make it work across restarts. Registering a <code>transactional.id</code> gives the producer an epoch; the coordinator increments it on each registration and rejects writes from any older epoch. A producer that stalled and was replaced (a zombie) finds its writes refused, which is zombie fencing, and the KIP describes the epoch as the mechanism. And on registration the coordinator finishes whatever the previous incarnation left open, aborting it, so a restart never leaves a transaction half-committed.</p>
+</section>
+
+<section id="read-committed">
+  <h2>What the consumer sees</h2>
+  <p>Transactional records sit in the partition log with ordinary ones. A consumer with <code>isolation.level=read_uncommitted</code>, the default, reads them all, including records from transactions that will be aborted. A consumer with <code>read_committed</code> reads only up to the last stable offset, the position below which every transaction has committed or aborted, and skips records whose transaction aborted. The last stable offset is therefore behind the high watermark by however long the oldest open transaction has been open, which is the mechanism by which a slow or stuck transactional producer increases every downstream consumer's latency. Transaction timeouts exist for that reason; a transaction left open past <code>transaction.timeout.ms</code> is aborted by the coordinator.</p>
+</section>
+
+<section id="streams">
+  <h2>Kafka Streams and the cost</h2>
+  <p>Kafka Streams wraps all of this behind <code>processing.guarantee=exactly_once_v2</code>: each task's consumed offsets, state-store changelog writes and output writes are one transaction per commit interval. The v2 (KIP-447, Kafka 2.5) uses one transactional producer per processing thread rather than one per input partition, which made the mechanism cheap enough to use with many partitions. Flink's Kafka sink uses the same transactional producer, with the transaction committed on checkpoint completion, as <a href="07-end-to-end-exactly-once.html">chapter 07</a> explains.</p>
+  <p>The Confluent post's measurements, from Kafka 0.11 with 1 KB messages and transactions committed every 100 ms, are the numbers to carry.</p>
+  <table>
+    <thead><tr><th>Setting</th><th>Throughput cost</th></tr></thead>
+    <tbody>
+      <tr><td>Idempotent producer</td><td>No measurable change</td></tr>
+      <tr><td>Transactions, against <code>acks=all</code> with one request in flight</td><td>About 3% lower</td></tr>
+      <tr><td>Transactions, against <code>acks=1</code> with five in flight</td><td>About 20% lower</td></tr>
+      <tr><td>Kafka Streams exactly-once, 100 ms commit interval</td><td>15% lower at 1 KB messages, 30% at 100 bytes</td></tr>
+      <tr><td>Kafka Streams exactly-once, 30 s commit interval</td><td>No overhead for messages of 1 KB or more</td></tr>
+    </tbody>
+  </table>
+  <p>The shape of the table is the lesson: the cost is per transaction, so it is set by the commit interval, and it is relative to how much durability you already paid for. A pipeline that already runs <code>acks=all</code> pays almost nothing for transactions; one that ran <code>acks=1</code> was never durable and the 20% is the price of becoming so. For GridDP's orders pipeline, five records a second, the cost is irrelevant and exactly-once is on. For telemetry at 480 records a second it is still small, and the reason it is off there is that the sink is idempotent anyway, which <a href="07-end-to-end-exactly-once.html">chapter 07</a> explains.</p>
+</section>
+
+<section id="meaning">
+  <h2>What exactly-once means</h2>
+  <p>The guarantee is that a record's effect on Kafka-managed state (output topics, committed offsets, changelog topics) happens once. It does not mean the processing code runs once; a task that writes to an external database inside its processing and then fails before commit has written to the database once and will process the record again after recovery. Everything the transaction does not cover is at-least-once, and must be made idempotent by other means. The honest phrase, which Flink's documentation uses, is that each event affects the managed state exactly once. Everything else in Section C is about extending what "managed state" covers.</p>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>Why is exactly-once delivery impossible at the network level, and what is possible instead?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>An acknowledgement can be lost after the write happened, so the sender must either give up (loss) or resend (duplicate). What is possible is making the second write have no effect. See <a href="#three">three guarantees</a>.</p></div></details>
+    </li>
+    <li>
+      <p>How does the idempotent producer detect a duplicate, and what case does it not cover?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>A per-partition sequence number per producer id; the broker discards a batch whose number it already wrote. It does not survive a producer restart, which gets a new producer id. See <a href="#idempotent">idempotent producer</a>.</p></div></details>
+    </li>
+    <li>
+      <p>What role does the <code>transactional.id</code> epoch play?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Each registration increments it and the coordinator rejects writes from older epochs, so a stalled previous instance (a zombie) cannot commit. See <a href="#transactions">transactions</a>.</p></div></details>
+    </li>
+    <li>
+      <p>A <code>read_committed</code> consumer's lag rises although the producer is healthy. What mechanism explains it?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>The consumer reads only to the last stable offset, which trails the high watermark while any transaction is open; a slow or stuck transaction holds it back until it commits or times out. See <a href="#read-committed">what the consumer sees</a>.</p></div></details>
+    </li>
+    <li>
+      <p>What sets the cost of transactions, and what does "exactly-once" not cover?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>The commit interval, since the cost is per transaction, relative to the durability already paid for. It covers Kafka-managed state only; external side effects in processing code run at-least-once. See <a href="#streams">the cost</a> and <a href="#meaning">meaning</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>At-most-once or at-least-once is the only network-level choice. Exactly-once is built by making duplicates harmless.</li>
+    <li>The idempotent producer deduplicates by sequence number within a producer's life; transactions make writes across partitions and the offsets atomic, with epochs fencing zombies and <code>read_committed</code> hiding uncommitted records.</li>
+    <li>Cost is per transaction and small against <code>acks=all</code>. The guarantee covers managed state only.</li>
+  </ul>
+  <p><a href="06-state-and-checkpoints.html">Chapter 06</a> is about the state itself: how a processor's accumulated memory survives a failure.</p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://www.confluent.io/blog/exactly-once-semantics-are-possible-heres-how-apache-kafka-does-it/" target="_blank" rel="noopener"><strong>Exactly-Once Semantics Are Possible: Here's How Kafka Does It</strong></a> — Neha Narkhede, Confluent blog, June 2017, updated 2025. The idempotent producer, transactions and the measurements in this chapter's table.</li>
+    <li><a href="https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging" target="_blank" rel="noopener"><strong>KIP-98: Exactly Once Delivery and Transactional Messaging</strong></a> — Apache Kafka wiki. The design: producer ids, epochs, the coordinator, the transaction log, markers and the last stable offset.</li>
+    <li><a href="https://cwiki.apache.org/confluence/display/KAFKA/KIP-447%3A+Producer+scalability+for+exactly+once+semantics" target="_blank" rel="noopener"><strong>KIP-447: Producer Scalability for Exactly Once Semantics</strong></a> — Apache Kafka wiki. Why one producer per thread replaced one per partition, and the consumer-group fencing that made it safe.</li>
+    <li><a href="https://kafka.apache.org/documentation/#semantics" target="_blank" rel="noopener"><strong>Message Delivery Semantics</strong></a> — Apache Kafka documentation. The three guarantees in the project's own words.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

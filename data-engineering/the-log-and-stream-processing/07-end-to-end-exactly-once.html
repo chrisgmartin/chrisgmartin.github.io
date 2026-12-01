@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>End-to-End Exactly Once — The Log and Stream Processing</title>
+<!-- HEAD:seo -->
+<meta name="description" content="Replayable sources, transactional or idempotent sinks, two-phase commit into a table, and the honest limits of the guarantee.">
+<link rel="canonical" href="https://christopherm.xyz/data-engineering/the-log-and-stream-processing/07-end-to-end-exactly-once">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="End-to-End Exactly Once — The Log and Stream Processing">
+<meta property="og:description" content="Replayable sources, transactional or idempotent sinks, two-phase commit into a table, and the honest limits of the guarantee.">
+<meta property="og:url" content="https://christopherm.xyz/data-engineering/the-log-and-stream-processing/07-end-to-end-exactly-once">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#edges">The guarantee stops at the edge</a>
+    <a href="#idempotent-sinks">Idempotent sinks</a>
+    <a href="#two-phase">Transactional sinks: two-phase commit on the checkpoint</a>
+    <a href="#dedup">Deduplication as a last resort</a>
+    <a href="#limits">The honest limits</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="06-state-and-checkpoints.html">← Previous: State and Checkpoints</a>
+    <a href="08-batch-is-a-special-case.html">Next: Batch Is a Special Case →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section C · Correctness</span>
+  <h1>End-to-End Exactly Once</h1>
+  <p class="subtitle">Replayable sources, transactional or idempotent sinks, two-phase commit into a table, and the honest limits of the guarantee.</p>
+</header>
+
+<section id="edges">
+  <h2>The guarantee stops at the edge</h2>
+  <p><a href="05-delivery-guarantees.html">Chapter 05</a> made writes within Kafka exactly-once and <a href="06-state-and-checkpoints.html">chapter 06</a> made a processor's state recoverable. Neither reaches outside: the database the job writes to, the table in the lake, the alert it sends. Flink's documentation states the two conditions for end-to-end exactly-once plainly: sources must be replayable, and sinks must be transactional or idempotent. The source condition is what the log gives. The sink condition is this chapter.</p>
+  <p>The failure to design against is specific. The job processes records 1,000 to 1,200, writes their results to the sink, and fails before the checkpoint that would record offset 1,200. On recovery it restores the checkpoint at offset 1,000 and processes 1,000 to 1,200 again. The sink now receives those results a second time. Either the second write must be rejected as a duplicate, or the first write must not have become visible until the checkpoint confirmed it.</p>
+</section>
+
+<section id="idempotent-sinks">
+  <h2>Idempotent sinks</h2>
+  <p>A write is idempotent when doing it twice leaves the same result as doing it once. An upsert keyed by a unique id is idempotent: writing "GPU GD-7F21, minute 14:03, average 71 °C" twice leaves one row. An insert is not; an increment is not. If the sink supports keyed upserts (a key-value store, a database with a primary key and ON CONFLICT, a table format with a MERGE on a key), and every result the job emits has a deterministic key and a deterministic value, then replay produces identical writes that overwrite themselves and no transaction is needed.</p>
+  <p>Deterministic is the condition that gets missed. A window result is deterministic if the same input records produce the same output, which holds for a sum but not for "first record seen" under a different arrival order, and not for anything that reads the wall clock. A per-record result keyed by the record's own id is deterministic. A result that includes a processing-time timestamp or an auto-generated id is not, and replaying it creates a second row with a different key.</p>
+  <p>GridDP's telemetry sink is idempotent: each window result is keyed by GPU serial and window start, and each raw record by serial and event time. That is why, from chapter 05, the telemetry pipeline runs without Kafka transactions. Duplicates can reach the lake; the MERGE on the key makes them disappear. Order within a key is preserved by partitioning, from <a href="02-partitions-keys-and-consumers.html">chapter 02</a>, so the last write for a key is the right one.</p>
+</section>
+
+<section id="two-phase">
+  <h2>Transactional sinks: two-phase commit on the checkpoint</h2>
+  <p>When the sink cannot deduplicate (an append-only table, a message queue, a system with no key), the write must be held back until the checkpoint confirms it. Flink's pattern is a two-phase commit tied to the checkpoint cycle.</p>
+  <ol>
+    <li><strong>Write, uncommitted.</strong> During the checkpoint interval the sink writes into a transaction the external system holds open (a Kafka transaction, a staged set of files, a database transaction) but does not commit.</li>
+    <li><strong>Pre-commit at the barrier.</strong> When the checkpoint barrier reaches the sink, it flushes the pending writes, records in its own checkpointed state whatever is needed to commit later (the transaction id, the list of files), and opens a new transaction for the next interval.</li>
+    <li><strong>Commit on completion.</strong> When the coordinator confirms that every operator's snapshot is durable, it notifies the sink, which commits the transaction. If the job fails after the checkpoint completed but before the commit, recovery restores the sink's state, finds the recorded transaction, and commits it again; the commit must therefore be idempotent, which Kafka's transaction protocol and a table format's metadata swap both are.</li>
+  </ol>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 240" role="img" aria-label="A transactional sink writes uncommitted during the interval, pre-commits at the barrier and records the transaction in its checkpoint, and commits on checkpoint completion"><defs><marker id="two-phase-commit-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><line x1="40" y1="120" x2="690" y2="120" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#two-phase-commit-ah)"/><text x="690" y="142" text-anchor="end" font-size="10" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="690" dy="0">time →</tspan></text><rect x="40" y="70" width="210" height="50" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.9"/><text x="145.0" y="90" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="145.0" dy="0">write, uncommitted</tspan></text><text x="145.0" y="106" text-anchor="middle" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="145.0" dy="0">into open transaction T1</tspan></text><rect x="250" y="70" width="66" height="50" rx="3" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.1"/><text x="283.0" y="90" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text)"><tspan x="283.0" dy="0">pre-commit</tspan></text><rect x="316" y="70" width="174" height="50" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.9"/><text x="403.0" y="90" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="403.0" dy="0">write, uncommitted</tspan></text><text x="403.0" y="106" text-anchor="middle" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="403.0" dy="0">into transaction T2</tspan></text><rect x="490" y="70" width="66" height="50" rx="3" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.1"/><text x="523.0" y="90" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text)"><tspan x="523.0" dy="0">pre-commit</tspan></text><text x="283" y="60" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--accent)"><tspan x="283" dy="0">barrier n</tspan></text><text x="523" y="60" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--accent)"><tspan x="523" dy="0">barrier n+1</tspan></text><line x1="360" y1="170" x2="360" y2="124" style="stroke:var(--secondary);stroke-width:1.4" marker-end="url(#two-phase-commit-ah)"/><text x="360" y="188" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--secondary);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="360" dy="0">checkpoint n complete → commit T1</tspan></text><text x="360" y="204" text-anchor="middle" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">visible to readers from here</tspan></text><line x1="600" y1="170" x2="600" y2="124" style="stroke:var(--secondary);stroke-width:1.4" marker-end="url(#two-phase-commit-ah)"/><text x="600" y="188" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--secondary);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="600" dy="0">n+1 complete → commit T2</tspan></text><text x="360" y="232" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="360" dy="0">fail before completion: T aborts and the interval replays · fail after: recovery re-commits the recorded T</tspan></text></svg><figcaption>A sink writes uncommitted during the interval, pre-commits when the barrier arrives and records the transaction in its checkpoint, and commits when the checkpoint completes. A failure before completion aborts; a failure after re-commits the recorded transaction.</figcaption></figure>
+  <p>The results become visible to readers only at commit, so the sink's latency is the checkpoint interval plus commit time, and a reader of the output sees data in steps of one checkpoint. For the Kafka sink that means downstream consumers must use <code>read_committed</code> or they will see the uncommitted writes early and the aborted ones after a failure. For the Iceberg sink, covered in the <a href="../../data-platform/open-table-formats-internals/08-streaming-into-tables.html">table formats guide</a>, each checkpoint becomes one table commit.</p>
+  <p>One operational trap: the external transaction has its own timeout. Kafka brokers abort a transaction open longer than <code>transaction.max.timeout.ms</code>, fifteen minutes by default. A Flink job whose checkpoint is delayed longer than that (a long recovery, a stalled alignment) has its pre-committed transaction aborted under it, and the data from that interval is lost rather than duplicated. Set the sink's transaction timeout above the longest checkpoint plus recovery you expect, and alert on checkpoint duration.</p>
+</section>
+
+<section id="dedup">
+  <h2>Deduplication as a last resort</h2>
+  <p>When neither pattern is available, the consumer deduplicates: keep the ids of records it has processed and drop repeats. This is a stateful operator in its own right, sized by <a href="06-state-and-checkpoints.html">chapter 06</a>'s rule, and it must have a time-to-live or it grows forever. Its correctness depends on duplicates arriving within the TTL, which for Kafka replays is bounded by the checkpoint interval and for upstream producer retries by a few seconds, and on the id being present and unique, which means the producer must assign it. A deduplicator with no TTL is an unbounded state bug; one with a TTL shorter than the replay window is a duplicate bug. Both are common.</p>
+</section>
+
+<section id="limits">
+  <h2>The honest limits</h2>
+  <p>Three things exactly-once does not cover, and each needs saying in a design review.</p>
+  <ul>
+    <li><strong>Side effects inside processing.</strong> A call to an external API, a notification, an email, made while processing a record, happens on every replay. Either make the external action idempotent with a key the job controls, or move it behind a transactional sink so it is triggered by committed output.</li>
+    <li><strong>Loss of the idempotence record.</strong> Every mechanism keeps a small piece of state that says what has been done: producer sequence numbers, the transaction log, the sink's checkpoint, the table's <code>txn</code> record. Delete it (a cleared checkpoint directory, a recreated topic, a copied table) while the source offsets survive, and the next run replays with no memory of having done so.</li>
+    <li><strong>Correctness of the computation.</strong> Exactly-once guarantees the right records are applied once. It says nothing about whether the window closed before the late data from <a href="04-time-watermarks-and-windows.html">chapter 04</a> arrived. A pipeline can be exactly-once and wrong.</li>
+  </ul>
+  <p>The phrase some engineers prefer, effectively once, is a reminder that the property is of the state's end result, achieved by making repeats harmless, and not a property of anything being delivered once.</p>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>State the two conditions for end-to-end exactly-once and describe the specific failure the sink condition guards against.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Replayable sources and transactional or idempotent sinks. A job writes results then fails before the checkpoint that would record the offsets, so recovery reprocesses and rewrites them. See <a href="#edges">the edge</a>.</p></div></details>
+    </li>
+    <li>
+      <p>When is an idempotent sink enough, and what property of the results must hold?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>When the sink supports keyed upserts and every result has a deterministic key and value, so replay overwrites rather than duplicates. Results containing processing-time stamps or generated ids break it. See <a href="#idempotent-sinks">idempotent sinks</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Walk through the three phases of a checkpoint-tied two-phase commit and say what must be true of the commit step.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Write uncommitted during the interval; pre-commit at the barrier and record the transaction in checkpointed state; commit on checkpoint completion. The commit must be idempotent, because recovery after completion re-commits it. See <a href="#two-phase">two-phase commit</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why can a long checkpoint cause data loss rather than duplication with a transactional Kafka sink?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>The broker aborts transactions open longer than its maximum timeout, fifteen minutes by default, so a pre-committed transaction delayed past it is aborted and its records are gone. See <a href="#two-phase">the trap</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Name three things exactly-once does not cover.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Side effects inside processing code, loss of the idempotence record while source offsets survive, and the correctness of the computation itself (late data, wrong windows). See <a href="#limits">limits</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>End-to-end exactly-once needs replayable sources and sinks that are idempotent or transactional. Prefer idempotent when results have deterministic keys.</li>
+    <li>Transactional sinks tie a two-phase commit to the checkpoint: write uncommitted, pre-commit at the barrier, commit on completion, re-commit idempotently on recovery. Visibility steps by one checkpoint.</li>
+    <li>The guarantee is about state, not delivery, and does not cover side effects, lost idempotence records, or wrong computations.</li>
+  </ul>
+  <p>Section D begins with <a href="08-batch-is-a-special-case.html">chapter 08</a>: what all of this means for the batch jobs you still run.</p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://flink.apache.org/2018/02/28/an-overview-of-end-to-end-exactly-once-processing-in-apache-flink-with-apache-kafka-too/" target="_blank" rel="noopener"><strong>An Overview of End-to-End Exactly-Once Processing in Apache Flink</strong></a> — Piotr Nowojski and Mike Winters, Flink blog, February 2018. The two-phase commit sink explained with the Kafka example.</li>
+    <li><a href="https://nightlies.apache.org/flink/flink-docs-stable/docs/connectors/datastream/kafka/" target="_blank" rel="noopener"><strong>Kafka Connector</strong></a> — Apache Flink documentation. Delivery guarantees of the Kafka sink, the transaction timeout warning, and the <code>read_committed</code> requirement downstream.</li>
+    <li><a href="https://nightlies.apache.org/flink/flink-docs-stable/docs/learn-flink/fault_tolerance/" target="_blank" rel="noopener"><strong>Fault Tolerance via State Snapshots</strong></a> — Apache Flink documentation. The replayable-source and transactional-or-idempotent-sink conditions.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

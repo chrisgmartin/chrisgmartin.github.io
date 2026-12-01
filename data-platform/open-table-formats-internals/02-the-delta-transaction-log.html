@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>The Delta Transaction Log — Open Table Formats — Internals</title>
+<!-- HEAD:seo -->
+<meta name="description" content="JSON commits, Parquet checkpoints, how a reader rebuilds the table state, and how two writers commit at once without corrupting it.">
+<link rel="canonical" href="https://christopherm.xyz/data-platform/open-table-formats-internals/02-the-delta-transaction-log">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="The Delta Transaction Log — Open Table Formats — Internals">
+<meta property="og:description" content="JSON commits, Parquet checkpoints, how a reader rebuilds the table state, and how two writers commit at once without corrupting it.">
+<meta property="og:url" content="https://christopherm.xyz/data-platform/open-table-formats-internals/02-the-delta-transaction-log">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#log-dir">The table is a log of commits</a>
+    <a href="#checkpoints">Checkpoints: not replaying from zero</a>
+    <a href="#occ">Optimistic concurrency: two writers, one next version</a>
+    <a href="#atomic-put">Where the atomic put comes from</a>
+    <a href="#vacuum">Tombstones, VACUUM and time travel</a>
+    <a href="#features">Protocol versions and table features</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="01-from-files-to-a-table.html">← Previous: From Files to a Table</a>
+    <a href="03-icebergs-metadata-tree.html">Next: Iceberg's Metadata Tree →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section B · Three designs</span>
+  <h1>The Delta Transaction Log</h1>
+  <p class="subtitle">JSON commits, Parquet checkpoints, how a reader rebuilds the table state, and how two writers commit at once without corrupting it.</p>
+</header>
+
+<section id="log-dir">
+  <h2>The table is a log of commits</h2>
+  <p>A Delta table is a directory of data files plus a subdirectory called <code>_delta_log</code>. The log holds one JSON file per commit, named by version and zero-padded to twenty digits: <code>00000000000000000000.json</code>, <code>00000000000000000001.json</code> and so on. Each file is a list of actions. The current state of the table is whatever you get by replaying every action from version 0 to the latest. There is no separate "current file list": the list is the result of the replay.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 280" role="img" aria-label="The _delta_log directory: numbered JSON commits with actions, a Parquet checkpoint every ten commits, and a _last_checkpoint pointer"><defs><marker id="delta-log-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><text x="20" y="30" text-anchor="start" font-size="12" style="font-family:var(--mono);fill:var(--text);font-weight:600"><tspan x="20" dy="0">_delta_log/</tspan></text><rect x="20" y="50" width="100" height="120" rx="4" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="70.0" y="70" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="70.0" dy="0">…0008.json</tspan></text><text x="70.0" y="96" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="70.0" dy="0">add ×2</tspan></text><text x="70.0" y="112" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="70.0" dy="0">commitInfo</tspan></text><rect x="130" y="50" width="100" height="120" rx="4" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="180.0" y="70" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="180.0" dy="0">…0009.json</tspan></text><text x="180.0" y="96" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="180.0" dy="0">add ×3</tspan></text><text x="180.0" y="112" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="180.0" dy="0">remove ×1</tspan></text><text x="180.0" y="128" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="180.0" dy="0">commitInfo</tspan></text><rect x="240" y="50" width="100" height="120" rx="4" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="290.0" y="70" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="290.0" dy="0">…0010.json</tspan></text><text x="290.0" y="96" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="290.0" dy="0">add ×2</tspan></text><text x="290.0" y="112" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="290.0" dy="0">commitInfo</tspan></text><rect x="350" y="50" width="160" height="120" rx="4" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="430.0" y="70" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="430.0" dy="0">…0010.checkpoint.parquet</tspan></text><text x="430.0" y="94" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text)"><tspan x="430.0" dy="0">full state at v10:</tspan></text><text x="430.0" y="110" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="430.0" dy="0">every live add</tspan></text><text x="430.0" y="126" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="430.0" dy="0">+ unexpired removes</tspan></text><text x="430.0" y="142" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="430.0" dy="0">with per-file stats</tspan></text><rect x="520" y="50" width="100" height="120" rx="4" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="570.0" y="70" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="570.0" dy="0">…0011.json</tspan></text><text x="570.0" y="96" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="570.0" dy="0">add ×2</tspan></text><text x="570.0" y="112" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="570.0" dy="0">commitInfo</tspan></text><rect x="630" y="50" width="80" height="120" rx="4" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="670.0" y="70" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="670.0" dy="0">…0012.json</tspan></text><text x="670.0" y="96" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="670.0" dy="0">add ×2</tspan></text><text x="670.0" y="112" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="670.0" dy="0">commitInfo</tspan></text><text x="70" y="182" text-anchor="start" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="70" dy="0">replay →</tspan></text><rect x="300" y="210" width="160" height="40" rx="5" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.6"/><text x="380.0" y="233.78" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="380.0" dy="0">_last_checkpoint</tspan></text><path d="M 420 210 C 430 190, 430 180, 430 174" style="fill:none;stroke:var(--accent);stroke-width:1.4" marker-end="url(#delta-log-ah)"/><text x="472" y="236" text-anchor="start" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="472" dy="0">reader: load checkpoint, replay 11 and 12</tspan></text><text x="360" y="270" text-anchor="middle" font-size="11" style="font-family:var(--mono);fill:var(--text)"><tspan x="360" dy="0">state at v12 = fold(checkpoint 10, commit 11, commit 12)</tspan></text></svg><figcaption>A Delta table's <code>_delta_log</code>: numbered JSON commits, each a list of actions, with a Parquet checkpoint every ten commits and a <code>_last_checkpoint</code> pointer so readers can skip the replay.</figcaption></figure>
+  <p>The protocol defines a small set of action types. The ones that matter for the state of the table:</p>
+  <table>
+    <thead><tr><th>Action</th><th>What it says</th></tr></thead>
+    <tbody>
+      <tr><td><code>add</code></td><td>This data file is now part of the table, with its partition values, size, modification time and a JSON blob of statistics (row count, per-column min, max and null count).</td></tr>
+      <tr><td><code>remove</code></td><td>This file is no longer part of the table as of this timestamp. A tombstone, kept so a later VACUUM knows the file can be deleted.</td></tr>
+      <tr><td><code>metaData</code></td><td>The table's schema, partition columns, format and configuration. Replaced wholesale when any of these change.</td></tr>
+      <tr><td><code>protocol</code></td><td>Minimum reader and writer versions and, from reader version 3 and writer version 7, the named table features a client must support to read or write.</td></tr>
+      <tr><td><code>txn</code></td><td>An application id and a version number, so a streaming writer can record "I have written batch 1,204" and skip it on restart.</td></tr>
+      <tr><td><code>commitInfo</code></td><td>Who, when and what operation. Informational.</td></tr>
+    </tbody>
+  </table>
+  <p>Replay is a fold: start with an empty set of files, apply each <code>add</code> by inserting and each <code>remove</code> by deleting, keep the last <code>metaData</code> and <code>protocol</code> seen. The result is the snapshot at that version. Reading the table as of version 400 means stopping the fold at file 400, which is all time travel is.</p>
+</section>
+
+<section id="checkpoints">
+  <h2>Checkpoints: not replaying from zero</h2>
+  <p>A table that has committed once a minute for a year has half a million log files. Replaying them for every query is impossible, so the writer periodically writes a checkpoint: a Parquet file in <code>_delta_log</code> holding the complete folded state at version N, every current <code>add</code> plus the unexpired <code>remove</code> tombstones. The reference implementation checkpoints every ten commits by default. A reader finds the most recent checkpoint through the <code>_last_checkpoint</code> file, loads it, then replays only the JSON commits after it. Planning cost becomes one Parquet read plus at most a handful of small JSON files, independent of the table's age.</p>
+  <p>Two details matter in practice. The checkpoint is itself a table of file descriptors with statistics, so a planner can push the query's predicates into it and read only the <code>add</code> rows that could match. And the protocol says readers must not assume checkpoints exist at any particular frequency, which is why a writer that stops checkpointing (a custom client, a failed maintenance job) makes every reader slower every day without any error being raised.</p>
+  <p>GridDP's <code>gpu_telemetry</code> writer commits once a minute: 1,440 commits a day, 144 checkpoints a day, each a few megabytes describing every live file. The log directory grows by more metadata than some tables hold data. Log retention (the metadata cleanup threshold, by default thirty days of log) is what keeps the directory bounded, and expiring it also removes the ability to time travel past that point.</p>
+</section>
+
+<section id="occ">
+  <h2>Optimistic concurrency: two writers, one next version</h2>
+  <p>The log gives Delta its concurrency model. Only one file can ever be <code>…0401.json</code>. A writer that wants to commit version 401 must create that file with an operation that fails if it already exists, a put-if-absent. If the put fails, another writer got there first. The 2019 Databricks post that introduced the log lays out what happens next as five steps:</p>
+  <ol>
+    <li>Record the table version you started from (say 400).</li>
+    <li>Do your reads and writes: write new data files, build the list of actions.</li>
+    <li>Attempt to commit as version 401.</li>
+    <li>If someone else won 401, read their commit and check whether anything you read has changed. If your actions do not conflict with theirs, retry as 402 without rewriting your data files.</li>
+    <li>If they do conflict, fail.</li>
+  </ol>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 300" role="img" aria-label="Two Delta writers starting from version 400: A wins the put-if-absent for 401, B re-validates against 401 and commits as 402"><defs><marker id="delta-occ-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><text x="130" y="30" text-anchor="middle" font-size="13" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="130" dy="0">Writer A</tspan></text><text x="590" y="30" text-anchor="middle" font-size="13" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="590" dy="0">Writer B</tspan></text><rect x="280" y="44" width="160" height="40" rx="5" style="fill:transparent;stroke:var(--border-strong);stroke-width:1.2"/><text x="360.0" y="67.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="360.0" dy="0">v400 (both read)</tspan></text><rect x="50" y="110" width="160" height="44" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="130.0" y="135.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="130.0" dy="0">write files a1, a2</tspan></text><rect x="510" y="110" width="160" height="44" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="590.0" y="135.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="590.0" dy="0">write files b1</tspan></text><line x1="288.5" y1="85.1" x2="209.2" y2="108.6" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#delta-occ-ah)"/><line x1="431.5" y1="85.1" x2="510.8" y2="108.6" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#delta-occ-ah)"/><rect x="50" y="180" width="160" height="44" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="130.0" y="200" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="130.0" dy="0">put 401.json</tspan></text><text x="130.0" y="216" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="130.0" dy="0">succeeds</tspan></text><rect x="510" y="180" width="160" height="44" rx="5" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.6"/><text x="590.0" y="200" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="590.0" dy="0">put 401.json</tspan></text><text x="590.0" y="216" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="590.0" dy="0">already exists</tspan></text><line x1="130.0" y1="158.0" x2="130.0" y2="175.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#delta-occ-ah)"/><line x1="590.0" y1="158.0" x2="590.0" y2="175.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#delta-occ-ah)"/><rect x="510" y="250" width="160" height="44" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="590.0" y="270" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="590.0" dy="0">read 401, no overlap</tspan></text><text x="590.0" y="286" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="590.0" dy="0">put 402.json ✓</tspan></text><line x1="590.0" y1="228.0" x2="590.0" y2="245.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#delta-occ-ah)"/><text x="360" y="160" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">only one file can be 401.json</tspan></text><text x="360" y="206" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">conflict = did A change</tspan></text><text x="360" y="222" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">anything B read?</tspan></text><text x="360" y="280" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">B&#x27;s data files are reused; only the commit is retried</tspan></text></svg><figcaption>Two writers both start at version 400. Writer A wins the put-if-absent for 401. Writer B reads 401, sees no conflict with its own actions, and commits the same data files as 402.</figcaption></figure>
+  <p>Conflict detection is about what was read, not what was written. Two appends to different partitions never conflict: neither read anything the other changed. An append and a compaction that rewrites the appended partition do not conflict either, because the compaction only removed files that existed when it started. Two jobs that both <code>remove</code> the same file do conflict, and the loser gets an error, because its decision was based on a file that no longer exists. The reference implementation also treats a change to <code>metaData</code> or <code>protocol</code> by the winner as a conflict for everyone, since the loser's actions were built against a schema that has changed.</p>
+  <p>On GridDP's <code>usage_events</code> table three writers share the log: CDC applying corrections every few minutes, a nightly compaction, and a weekly compliance delete. CDC and compaction retry past each other most of the time because they touch different files. The compliance delete rewrites files CDC is about to update, and whichever loses the race fails. The fix is scheduling, not configuration: run the delete in the window before compaction, when CDC is paused, or accept retries with a bounded attempt count.</p>
+</section>
+
+<section id="atomic-put">
+  <h2>Where the atomic put comes from</h2>
+  <p>The whole model depends on one primitive: create this exact file name only if it does not exist. HDFS and Azure Data Lake Storage provide that. S3 did not until 2024, when it gained conditional writes; before that Delta on S3 needed an external lock, and the open-source project shipped a DynamoDB-backed log store so that concurrent writers from separate clusters would agree on who got the next version. Without it, two writers could both believe they wrote 401 and one commit would silently overwrite the other. If you ever inherit a Delta table on S3 with a history of odd data loss, the first question is what log store the writers used.</p>
+  <p>The protocol's newer catalog-managed tables move the atomic step out of the file system entirely: a writer stages a commit under a UUID name and asks a catalog to ratify it, and the catalog, which has a real database underneath, is the point of serialisation. That brings Delta closer to how Iceberg has always committed, and <a href="06-catalogs-and-commits.html">chapter 06</a> compares the two.</p>
+</section>
+
+<section id="vacuum">
+  <h2>Tombstones, VACUUM and time travel</h2>
+  <p>A <code>remove</code> action does not delete anything. The file stays in storage because a reader resolving an older version may still need it, and because a writer that started before the remove may still be reading it. The protocol's rule is that removed files may be deleted lazily after a user-specified retention period, with a default of seven days. VACUUM is the command that does it: list the files in the table directory, subtract the files any retained version still references, delete the rest. Shortening the retention to hours to save storage is the classic way to break a long-running query or a stream reader that was resolving an older snapshot, and the implementation refuses to go below the default unless you override a safety check.</p>
+  <p>Time travel is bounded by both retentions. You can read version 300 only if its log files have not been cleaned up and its data files have not been vacuumed. For <code>gpu_telemetry</code>, which is append-only, VACUUM has nothing to remove until compaction starts replacing small files with large ones, at which point it is reclaiming most of a day's writes every day.</p>
+</section>
+
+<section id="features">
+  <h2>Protocol versions and table features</h2>
+  <p>Delta evolved by adding capabilities that older clients cannot read: column mapping for renames and drops, deletion vectors, timestamps without time zone, a second checkpoint format with sidecar files, clustering, in-commit timestamps, row tracking, variant columns. Each is a named table feature. The <code>protocol</code> action lists the features a reader must support and the features a writer must support, and a client that does not recognise a required feature must refuse rather than guess. A feature being listed means supported, not active: a table can carry <code>deletionVectors</code> in its writer features and have no vectors yet.</p>
+  <p>The practical consequence is that enabling a feature on a shared table is a one-way door for every client that reads it. Turning on deletion vectors to speed up the compliance deletes on <code>usage_events</code> also means the Trino version in the analytics cluster, the Python reader in the billing service and the UniForm export to Iceberg all have to understand them, on the day you turn them on. Check the client matrix before the ALTER TABLE, not after.</p>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>How does a Delta reader determine which data files are in the table at version N?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Load the latest checkpoint at or before N, then replay the JSON commits after it up to N, applying each <code>add</code> and <code>remove</code>. The current file set is the result of the fold. See <a href="#log-dir">the log</a> and <a href="#checkpoints">checkpoints</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Two writers both start from version 400 and append to different partitions. Describe what happens at commit time.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>One wins the put-if-absent for 401. The other reads 401, finds no overlap with what it read, and retries as 402 without rewriting its data files. Appends to disjoint partitions never conflict. See <a href="#occ">optimistic concurrency</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why did Delta on S3 historically need a DynamoDB log store, and what changed?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>The commit protocol needs create-if-not-exists on the next log file, and S3 had no conditional put, so an external lock was needed to stop two writers both believing they wrote the same version. S3 added conditional writes in 2024. See <a href="#atomic-put">the atomic put</a>.</p></div></details>
+    </li>
+    <li>
+      <p>What does a <code>remove</code> action do to the file it names, and what eventually deletes the file?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Nothing physically. It is a tombstone marking the file as no longer part of the table. VACUUM deletes files no retained version references, after the retention period, default seven days. See <a href="#vacuum">tombstones and VACUUM</a>.</p></div></details>
+    </li>
+    <li>
+      <p>You enable deletion vectors on a table read by three different engines. What must be true first?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Every engine must support the <code>deletionVectors</code> reader feature, because the protocol requires unsupporting clients to refuse the table. Enabling it is a one-way door for all readers. See <a href="#features">table features</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>A Delta table's state is the fold of an ordered log of actions. Checkpoints make the fold cheap; time travel is stopping the fold early.</li>
+    <li>Concurrency is a race for the next log file name, settled by put-if-absent, with conflicts judged on what each writer read. Disjoint appends never conflict.</li>
+    <li>Removed files stay until VACUUM, bounded by a retention that also bounds time travel. Table features make new capabilities a one-way door for every reader.</li>
+  </ul>
+  <p><a href="03-icebergs-metadata-tree.html">Chapter 03</a> takes the second design, where the current file set is a tree you walk rather than a log you replay.</p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://www.databricks.com/blog/2019/08/21/diving-into-delta-lake-unpacking-the-transaction-log.html" target="_blank" rel="noopener"><strong>Diving Into Delta Lake: Unpacking the Transaction Log</strong></a> — Burak Yavuz, Michael Armbrust and Brenner Heintz, Databricks blog, August 2019. The post this chapter's five-step concurrency walk comes from.</li>
+    <li><a href="https://github.com/delta-io/delta/blob/master/PROTOCOL.md" target="_blank" rel="noopener"><strong>Delta Transaction Log Protocol</strong></a> — delta.io. The specification: action schemas, checkpoint kinds, table features, deletion vector descriptors, catalog-managed commits. Read the Action Reconciliation and Requirements for Writers sections.</li>
+    <li><a href="https://docs.delta.io/latest/concurrency-control.html" target="_blank" rel="noopener"><strong>Concurrency Control</strong></a> — Delta Lake documentation. The conflict matrix for the reference implementation: which operation pairs fail and which retry.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

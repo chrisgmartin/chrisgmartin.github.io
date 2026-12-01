@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Streaming Into Tables — Open Table Formats — Internals</title>
+<!-- HEAD:seo -->
+<meta name="description" content="Commit cadence against file count, how Flink and Spark commit once per checkpoint, CDC merges, and what exactly-once means for a table.">
+<link rel="canonical" href="https://christopherm.xyz/data-platform/open-table-formats-internals/08-streaming-into-tables">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Streaming Into Tables — Open Table Formats — Internals">
+<meta property="og:description" content="Commit cadence against file count, how Flink and Spark commit once per checkpoint, CDC merges, and what exactly-once means for a table.">
+<meta property="og:url" content="https://christopherm.xyz/data-platform/open-table-formats-internals/08-streaming-into-tables">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#cadence">Commit cadence is the whole trade</a>
+    <a href="#flink">Flink into Iceberg: one commit per checkpoint</a>
+    <a href="#spark">Spark into Delta: the txn action</a>
+    <a href="#hudi-stream">Hudi: the writer is the pipeline</a>
+    <a href="#cdc">Applying a change stream to a table</a>
+    <a href="#eos">What exactly-once means for a table</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="07-keeping-a-table-healthy.html">← Previous: Keeping a Table Healthy</a>
+    <a href="09-choosing-and-operating-at-griddp.html">Next: Choosing and Operating at GridDP →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section C · Operating a table</span>
+  <h1>Streaming Into Tables</h1>
+  <p class="subtitle">Commit cadence against file count, how Flink and Spark commit once per checkpoint, CDC merges, and what exactly-once means for a table.</p>
+</header>
+
+<section id="cadence">
+  <h2>Commit cadence is the whole trade</h2>
+  <p>A streaming writer into a table has one dial: how often it commits. Each commit is a table version, visible to readers, so the commit interval is the table's freshness. Each commit also writes at least one file per partition touched and one metadata update, so the commit interval is also the rate at which the table decays. Freshness of one minute means 1,440 versions and a few thousand files a day; freshness of ten minutes means a tenth of each. There is no setting that gives one-minute freshness and ten-minute file counts except compaction, which is why <a href="07-keeping-a-table-healthy.html">chapter 07</a> and this one are the same problem from two sides.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 240" role="img" aria-label="Commit interval against freshness and files per day for the telemetry table; compaction is the only way to have fresh data and few files"><defs><marker id="commit-cadence-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="20" y="24" width="160" height="30" rx="3" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1"/><text x="100.0" y="44" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="100.0" dy="0">commit interval</tspan></text><rect x="190" y="24" width="130" height="30" rx="3" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1"/><text x="255.0" y="44" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="255.0" dy="0">freshness</tspan></text><rect x="330" y="24" width="130" height="30" rx="3" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1"/><text x="395.0" y="44" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="395.0" dy="0">files / day</tspan></text><rect x="470" y="24" width="230" height="30" rx="3" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1"/><text x="585.0" y="44" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="585.0" dy="0">verdict</tspan></text><rect x="20" y="62" width="160" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.8"/><text x="100.0" y="82" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="100.0" dy="0">every 10 s</tspan></text><rect x="190" y="62" width="130" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.8"/><text x="255.0" y="82" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="255.0" dy="0">10 s</tspan></text><rect x="330" y="62" width="130" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.8"/><text x="395.0" y="82" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="395.0" dy="0">~12,000</tspan></text><rect x="470" y="62" width="230" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.8"/><text x="585.0" y="82" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text)"><tspan x="585.0" dy="0">unworkable without compaction</tspan></text><rect x="20" y="98" width="160" height="30" rx="3" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.2"/><text x="100.0" y="118" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="100.0" dy="0">every 1 min</tspan></text><rect x="190" y="98" width="130" height="30" rx="3" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.2"/><text x="255.0" y="118" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="255.0" dy="0">1 min</tspan></text><rect x="330" y="98" width="130" height="30" rx="3" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.2"/><text x="395.0" y="118" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="395.0" dy="0">~2,000</tspan></text><rect x="470" y="98" width="230" height="30" rx="3" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.2"/><text x="585.0" y="118" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text)"><tspan x="585.0" dy="0">GridDP&#x27;s choice + hourly compaction</tspan></text><rect x="20" y="134" width="160" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.8"/><text x="100.0" y="154" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="100.0" dy="0">every 10 min</tspan></text><rect x="190" y="134" width="130" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.8"/><text x="255.0" y="154" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="255.0" dy="0">10 min</tspan></text><rect x="330" y="134" width="130" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.8"/><text x="395.0" y="154" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="395.0" dy="0">~200</tspan></text><rect x="470" y="134" width="230" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.8"/><text x="585.0" y="154" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text)"><tspan x="585.0" dy="0">misses the 2-minute alerting need</tspan></text><rect x="20" y="170" width="160" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.8"/><text x="100.0" y="190" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="100.0" dy="0">hourly batch</tspan></text><rect x="190" y="170" width="130" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.8"/><text x="255.0" y="190" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="255.0" dy="0">1 h</tspan></text><rect x="330" y="170" width="130" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.8"/><text x="395.0" y="190" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="395.0" dy="0">~24</tspan></text><rect x="470" y="170" width="230" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:0.8"/><text x="585.0" y="190" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text)"><tspan x="585.0" dy="0">the old lake</tspan></text><text x="360" y="228" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">freshness and file count move together; only compaction separates them</tspan></text></svg><figcaption>Commit interval against files per day and freshness for GridDP's telemetry table. One minute gives fresh data and thousands of files; ten minutes gives a tenth of the files; compaction is the only way to have both.</figcaption></figure>
+  <p>GridDP's telemetry readers are a dashboard that refreshes every minute and alerting that wants data within two minutes of the GPU reporting it. The hourly batch job of the old lake gave neither. A one-minute commit gives both and about 2,000 files a day; the hourly compaction from chapter 07 brings the day back to about 100 files. Decide the commit interval from the readers' freshness requirement and the compaction schedule from the commit interval, in that order.</p>
+</section>
+
+<section id="flink">
+  <h2>Flink into Iceberg: one commit per checkpoint</h2>
+  <p>Flink's fault tolerance, covered in the <a href="../../data-engineering/the-log-and-stream-processing/06-state-and-checkpoints.html">stream processing guide</a>, takes a consistent snapshot of every operator's state at intervals, by flowing barriers through the job. The Iceberg sink uses that mechanism as its transaction boundary. Writer tasks write data files continuously and, when a checkpoint barrier arrives, close their files and send the file descriptors to a single committer operator. The committer stores them in its checkpointed state. When Flink confirms the checkpoint completed, the committer performs one Iceberg commit containing every file from that checkpoint, in the <code>notifyCheckpointComplete</code> callback. If the job fails after the checkpoint but before the commit, it restores the committer's state and commits the same files again; if it fails before the checkpoint, the files are never committed and become orphans for maintenance to remove.</p>
+  <p>Two consequences follow. The checkpoint interval is the commit interval, so the freshness dial above is Flink's <code>execution.checkpointing.interval</code>. And a commit's size is one checkpoint's worth of data per writer task, so a job with 48 parallel writers and a one-minute checkpoint writes at least 48 files a minute into the current partition. Reducing writer parallelism, or shuffling by partition value before the writer so each task owns a partition, is how the file count is controlled at the source rather than by compaction afterwards.</p>
+  <p>Upsert mode (<code>write.upsert.enabled</code>, requiring a version 2 table with identifier fields) makes the sink emit an equality delete for each key before its insert. That is the fast, blind write from <a href="04-deletes-rewrite-or-record.html">chapter 04</a>, and the sink documentation's own maintenance section recommends compaction and conversion of equality deletes as the price.</p>
+</section>
+
+<section id="spark">
+  <h2>Spark into Delta: the txn action</h2>
+  <p>Spark Structured Streaming into a Delta table commits once per micro-batch, and the interval is the trigger. Idempotence across restarts comes from the <code>txn</code> action in the log: the sink writes its query id and the batch number into each commit, and on restart checks the log for the last committed batch for that query id, skipping any batch already present. That is how a stream that failed between writing data files and committing does not produce duplicates when it replays the batch. It is also why two streams must not share a query id, and why copying a Delta table's log to a new location while a stream is running against it produces a stream that thinks it has already written batches it has not.</p>
+  <p>MERGE as the streaming operation (<code>foreachBatch</code> with a merge statement) is the Delta route for CDC. Each batch scans the target for matching keys, pruned by file statistics, and rewrites the matching files or, with deletion vectors enabled, attaches vectors. Latency per batch is bounded below by that scan, which is why Delta CDC pipelines settle at trigger intervals of a few minutes rather than seconds.</p>
+</section>
+
+<section id="hudi-stream">
+  <h2>Hudi: the writer is the pipeline</h2>
+  <p>Hudi's streaming ingestion tool (Hudi Streamer, formerly DeltaStreamer) and its Flink and Spark sinks commit a <code>deltacommit</code> per micro-batch on a merge-on-read table and can run compaction, clustering and cleaning inline or in a parallel asynchronous service of the same job. That is the integrated design from <a href="05-hudi-keys-indexes-timeline.html">chapter 05</a>: a single long-running writer keeps the table healthy, with no separate maintenance schedule. The index makes each batch's upserts a lookup, and the incremental query view lets the next job in the chain read only the records this batch changed. For a CDC feed like <code>usage_events</code> it is the least machinery of the three, at the cost of a writer that must be configured correctly and is doing several jobs at once.</p>
+</section>
+
+<section id="cdc">
+  <h2>Applying a change stream to a table</h2>
+  <p>CDC rows from Postgres arrive as inserts, updates and deletes with a transaction order. Applying them to a table has three correctness requirements, independent of format.</p>
+  <ol>
+    <li><strong>Order within a key.</strong> Two updates to the same row must apply in source order. Partition the stream by primary key so one writer task sees all changes to a row, and carry a source sequence (log sequence number or commit timestamp) so a late-arriving older change can be discarded. Hudi's ordering field does this; in Iceberg and Delta the merge statement must compare it.</li>
+    <li><strong>Deletes that find their rows.</strong> A delete for a key must remove the current version wherever it lives. Equality deletes and Hudi's key index do this blind; Delta's MERGE scans for it.</li>
+    <li><strong>Exactly-once application.</strong> A replayed batch must not apply twice. Idempotent merges (an update that sets the row to a value is idempotent; an increment is not) plus the sink's checkpoint or <code>txn</code> mechanism give it.</li>
+  </ol>
+  <p>The alternative pattern, which the Uber platform post describes as its own evolution, is to land the raw change log as an append-only table and build the merged snapshot table from it on a schedule. The changelog table is the audit trail and the replay source; the snapshot table is what analysts query; and the merge runs as a batch with a wide window where the write amplification of copy-on-write does not matter. For <code>usage_events</code> GridDP does both: a changelog table fed at one-minute commits, and a snapshot table merged every fifteen minutes.</p>
+</section>
+
+<section id="eos">
+  <h2>What exactly-once means for a table</h2>
+  <p>A table has a property a message queue lacks: readers see versions, not messages. So exactly-once for a table sink means each source record's effect appears in exactly one committed version, and no version is missing it or has it twice. The Flink sink achieves it with the two-phase pattern above (data files written, descriptors checkpointed, commit on checkpoint completion, re-commit idempotently on recovery). Spark achieves it with the <code>txn</code> record. Hudi achieves it by recording the source checkpoint in the commit metadata and resuming from it. All three depend on the source being replayable from an offset, and all three produce duplicates if the writer's idempotence record is lost (a cleared checkpoint directory, a copied log) while the source offset is not.</p>
+  <p>The guarantee is also only as strong as the reader's use of it. A reader that queries the table mid-stream sees whatever version is current, which is complete as of its commit. A reader that polls and takes "new rows since my last query" by timestamp will miss rows committed with an older event time; take new rows by snapshot id or commit version instead, which is what incremental reads in all three formats provide.</p>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>What two quantities does the commit interval set, and in what order should you choose the interval and the compaction schedule?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Freshness and the rate of file and metadata growth. Choose the interval from the readers' freshness requirement, then the compaction schedule from the interval. See <a href="#cadence">cadence</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Describe how the Flink Iceberg sink turns a checkpoint into a commit, and what happens on a failure after the checkpoint but before the commit.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Writers close files at the barrier and send descriptors to the committer, which checkpoints them and commits when Flink confirms completion. After a failure in between, the committer restores its state and commits the same files again. See <a href="#flink">Flink into Iceberg</a>.</p></div></details>
+    </li>
+    <li>
+      <p>How does Spark Structured Streaming avoid writing a Delta micro-batch twice after a restart?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Each commit carries a <code>txn</code> action with the query id and batch number; on restart the sink reads the log and skips batches already committed for that id. See <a href="#spark">Spark into Delta</a>.</p></div></details>
+    </li>
+    <li>
+      <p>State the three correctness requirements for applying a CDC stream to a table.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Order within a key (partition by key, carry a source sequence), deletes that find their current row, and exactly-once application through idempotent merges plus the sink's checkpoint record. See <a href="#cdc">applying a change stream</a>.</p></div></details>
+    </li>
+    <li>
+      <p>A downstream job polls for "rows newer than my last run" by event timestamp and misses data. Why, and what should it use?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Late rows commit with older event times. Read incrementally by snapshot id or commit version, which every format exposes. See <a href="#eos">exactly-once for a table</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>Commit interval is freshness and decay rate at once. Set it from the readers, then schedule compaction to pay for it.</li>
+    <li>Flink commits once per checkpoint through a committer with checkpointed state; Spark records batch ids in the Delta log; Hudi's writer commits and maintains in one job. All need a replayable source.</li>
+    <li>CDC into a table needs per-key order, blind deletes, and idempotent application. Changelog plus periodic snapshot is the pattern when latency allows.</li>
+  </ul>
+  <p><a href="09-choosing-and-operating-at-griddp.html">Chapter 09</a> puts the three formats side by side and makes GridDP's choice.</p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://iceberg.apache.org/docs/latest/flink-writes/" target="_blank" rel="noopener"><strong>Flink Writes</strong></a> — Apache Iceberg documentation. The sink's commit on <code>notifyCheckpointComplete</code>, upsert mode, and the post-commit maintenance hooks.</li>
+    <li><a href="https://docs.delta.io/latest/delta-streaming.html" target="_blank" rel="noopener"><strong>Table Streaming Reads and Writes</strong></a> — Delta Lake documentation. Idempotent writes with <code>txnAppId</code> and <code>txnVersion</code>, and the streaming source.</li>
+    <li><a href="https://hudi.apache.org/docs/hoodie_streaming_ingestion" target="_blank" rel="noopener"><strong>Streaming Ingestion</strong></a> — Apache Hudi documentation. Hudi Streamer, checkpointing against the source, and inline against asynchronous table services.</li>
+    <li><a href="https://www.uber.com/blog/uber-big-data-platform/" target="_blank" rel="noopener"><strong>Uber's Big Data Platform: 100+ Petabytes with Minute Latency</strong></a> — Reza Shiftehfar, Uber Engineering, October 2018. The changelog-plus-merged-snapshot pattern as it was arrived at over four platform generations.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

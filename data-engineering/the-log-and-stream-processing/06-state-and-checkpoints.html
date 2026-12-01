@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>State and Checkpoints — The Log and Stream Processing</title>
+<!-- HEAD:seo -->
+<meta name="description" content="How a stream processor makes its state recoverable: barrier snapshots in Flink, changelog topics in Kafka Streams, and replay from offsets.">
+<link rel="canonical" href="https://christopherm.xyz/data-engineering/the-log-and-stream-processing/06-state-and-checkpoints">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="State and Checkpoints — The Log and Stream Processing">
+<meta property="og:description" content="How a stream processor makes its state recoverable: barrier snapshots in Flink, changelog topics in Kafka Streams, and replay from offsets.">
+<meta property="og:url" content="https://christopherm.xyz/data-engineering/the-log-and-stream-processing/06-state-and-checkpoints">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#state">What a stream processor remembers</a>
+    <a href="#barriers">Flink: barrier snapshots</a>
+    <a href="#streams">Kafka Streams: the changelog</a>
+    <a href="#sizing">State at GridDP</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="05-delivery-guarantees.html">← Previous: Delivery Guarantees</a>
+    <a href="07-end-to-end-exactly-once.html">Next: End-to-End Exactly Once →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section C · Correctness</span>
+  <h1>State and Checkpoints</h1>
+  <p class="subtitle">How a stream processor makes its state recoverable: barrier snapshots in Flink, changelog topics in Kafka Streams, and replay from offsets.</p>
+</header>
+
+<section id="state">
+  <h2>What a stream processor remembers</h2>
+  <p>A filter has no memory. Almost everything else does: a window holds the records or partial sums it has seen for each open window and key; a join holds one side waiting for the other; a deduplicator holds the ids it has seen; a running total holds the total. This is operator state, and it is the thing a failure threatens. Replaying the input from the log restores the records, but only if the operator's memory is restored to a point consistent with the offset the replay starts from. Restore state from Tuesday and offsets from Wednesday and every record in between is missing from the totals; the other way round and every record is counted twice.</p>
+  <p>So the problem is to take a snapshot of all operator state together with the input offsets, such that replaying from those offsets with that state produces the same results as if the failure had not happened. Flink and Kafka Streams solve it in two different ways, both built on the log.</p>
+</section>
+
+<section id="barriers">
+  <h2>Flink: barrier snapshots</h2>
+  <p>Flink's mechanism is a variant of the Chandy-Lamport distributed snapshot algorithm, which its documentation calls asynchronous barrier snapshotting. On a timer the checkpoint coordinator tells every source to record its current offsets and inject a numbered barrier into its output stream. The barrier flows with the records, never overtaking them. When an operator receives the barrier on an input, it has seen exactly the records before the barrier from that input. When it has received the barrier on all its inputs, it snapshots its state, forwards the barrier, and carries on. Because every operator snapshots at the same logical point in the stream, the collection of snapshots plus the source offsets is a consistent cut: it describes the job as if it had paused at that point.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 260" role="img" aria-label="A checkpoint barrier flows through a Flink job behind the records before it; each operator snapshots when it has the barrier from every input"><defs><marker id="barriers-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="20" y="90" width="100" height="50" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="70.0" y="110" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="70.0" dy="0">source</tspan></text><text x="70.0" y="126" text-anchor="middle" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="70.0" dy="0">offsets 4,071</tspan></text><rect x="300" y="90" width="110" height="50" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="355.0" y="110" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="355.0" dy="0">window</tspan></text><text x="355.0" y="126" text-anchor="middle" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="355.0" dy="0">state</tspan></text><rect x="560" y="90" width="110" height="50" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="615.0" y="110" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="615.0" dy="0">sink</tspan></text><text x="615.0" y="126" text-anchor="middle" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="615.0" dy="0">pending commit</tspan></text><line x1="124" y1="115" x2="296" y2="115" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#barriers-ah)"/><line x1="414" y1="115" x2="556" y2="115" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#barriers-ah)"/><circle cx="150" cy="115" r="3.5" style="fill:var(--text)"/><circle cx="175" cy="115" r="3.5" style="fill:var(--text)"/><circle cx="200" cy="115" r="3.5" style="fill:var(--text)"/><rect x="228" y="100" width="6" height="30" rx="1" style="fill:var(--accent);stroke:var(--accent);stroke-width:1"/><text x="231" y="92" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--accent)"><tspan x="231" dy="0">barrier n</tspan></text><circle cx="255" cy="115" r="3.5" style="fill:var(--text-muted)"/><circle cx="275" cy="115" r="3.5" style="fill:var(--text-muted)"/><text x="222" y="150" text-anchor="end" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="222" dy="0">before: in snapshot n</tspan></text><text x="240" y="150" text-anchor="start" font-size="9.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="240" dy="0">after: replayed</tspan></text><circle cx="450" cy="115" r="3.5" style="fill:var(--text)"/><circle cx="480" cy="115" r="3.5" style="fill:var(--text)"/><circle cx="510" cy="115" r="3.5" style="fill:var(--text)"/><rect x="180" y="200" width="360" height="40" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="360.0" y="223.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="360.0" dy="0">checkpoint n: offsets + window state + sink transaction</tspan></text><path d="M 70.0 140 L 70.0 172 L 360 172 L 360 196" style="fill:none;stroke:var(--secondary);stroke-width:1.2" stroke-dasharray="3 3"/><path d="M 355.0 140 L 355.0 172 L 360 172 L 360 196" style="fill:none;stroke:var(--secondary);stroke-width:1.2" stroke-dasharray="3 3"/><path d="M 615.0 140 L 615.0 172 L 360 172 L 360 196" style="fill:none;stroke:var(--secondary);stroke-width:1.2" stroke-dasharray="3 3"/><line x1="360" y1="190" x2="360" y2="198" style="stroke:var(--secondary);stroke-width:1.2" marker-end="url(#barriers-ah)"/><text x="360" y="40" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">the barrier never overtakes records; an operator with two inputs waits for both (alignment)</tspan></text></svg><figcaption>A checkpoint barrier flows through a Flink job behind the records before it. Each operator snapshots when it has the barrier from every input; the sources record their offsets; the sink's snapshot includes its pending commit.</figcaption></figure>
+  <p>The word asynchronous matters. The snapshot of a large state store is written to durable storage in the background while the operator keeps processing; state backends use copy-on-write so the snapshot is of the state at the barrier even as newer records change it. RocksDB-backed state checkpoints incrementally, uploading only the files that changed since the last checkpoint, which is what makes checkpoints of hundreds of gigabytes of state feasible every minute.</p>
+  <p>Alignment is the cost. An operator with two inputs that has the barrier from one must stop reading that input until the barrier arrives on the other, or records from after the barrier would be included in the pre-barrier snapshot. Under backpressure one input can lag the other by a long time and the checkpoint stalls. Flink offers two relaxations. At-least-once mode skips alignment, so the snapshot may include some post-barrier records that will be replayed after recovery, producing duplicates. Unaligned checkpoints keep exactly-once by snapshotting the in-flight buffered records along with the operator state, trading checkpoint size for checkpoint time. The documentation's note that alignment is needed only after a shuffle or a join is the useful one: a job that is a chain of per-key maps checkpoints without ever aligning.</p>
+  <p>Recovery is the mirror: restore every operator's state from the last completed checkpoint, rewind the sources to the recorded offsets, resume. Everything after the checkpoint is replayed, and the replayed records produce the same state changes they produced the first time because the state was reset to before them. A savepoint is a checkpoint triggered by an operator on purpose, with a stable format, used to upgrade or rescale the job and restart from the same cut.</p>
+</section>
+
+<section id="streams">
+  <h2>Kafka Streams: the changelog</h2>
+  <p>Kafka Streams has no coordinator and takes no distributed snapshot. Each task's state store (a RocksDB instance or an in-memory map, local to the task) is backed by a changelog topic, a compacted Kafka topic to which every state change is written as it happens. The changelog is the state's own log, in the sense of <a href="01-the-log.html">chapter 01</a>: the store is a materialised view of it, and restoring a store means replaying the changelog from the start. Because the topic is compacted, the replay is bounded by the number of keys, not the history.</p>
+  <p>Consistency between state and offsets comes from transactions, from <a href="05-delivery-guarantees.html">chapter 05</a>: a task's output records, its changelog writes and its consumed offsets commit together. On recovery a task's new host replays the changelog to rebuild the store, then resumes from the committed offsets, and the two agree because they were committed atomically. Standby replicas, which keep a second host's store warm by consuming the changelog continuously, shorten the restore time from minutes to seconds for large stores.</p>
+  <p>The two designs make different trades. Flink's checkpoint is a point-in-time cut with an interval you choose, and recovery replays up to one interval of input; state can be arbitrarily large with incremental checkpoints. Kafka Streams writes every state change to Kafka as it happens, so there is no checkpoint interval to tune, at the cost of a second write per state change and a store rebuild from Kafka on failover. Both are correct; the choice is usually made by which runtime the team already operates.</p>
+</section>
+
+<section id="sizing">
+  <h2>State at GridDP</h2>
+  <p>The telemetry alerting job keeps, per GPU, the last five readings and the open one-minute window: about 4,800 keys and a few kilobytes each, tens of megabytes of state, trivially checkpointed every ten seconds. The hourly utilisation job keeps an hour of partial sums per GPU plus six hours of allowed lateness from <a href="04-time-watermarks-and-windows.html">chapter 04</a>: seven hours of windows times 4,800 keys, still under a gigabyte. The order-to-incident join keeps every open order waiting for incidents against it, bounded by a time-to-live of thirty days: a few hundred thousand keys. The number to know for any stateful job is keys times bytes per key times retention, and the follow-up question is what bounds each factor. Unbounded keys (a join on a value that never repeats, a deduplication set with no expiry) are the ordinary reason a job that ran for a month fails on the second month.</p>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>Why is restoring state and offsets from different points wrong in both directions?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Older state with newer offsets skips the records between; newer state with older offsets counts them twice. The snapshot must capture both at one consistent point. See <a href="#state">what a processor remembers</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Describe how a barrier produces a consistent cut across operators.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Sources record offsets and inject the barrier; it flows behind the records before it; each operator snapshots once it has the barrier on all inputs, so every snapshot reflects exactly the pre-barrier records. See <a href="#barriers">barriers</a>.</p></div></details>
+    </li>
+    <li>
+      <p>What does alignment cost, and what are the two relaxations?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>An operator stops reading an input that has delivered its barrier until the others catch up, which stalls under backpressure. At-least-once mode skips alignment at the cost of duplicates; unaligned checkpoints snapshot in-flight records to keep exactly-once. See <a href="#barriers">barriers</a>.</p></div></details>
+    </li>
+    <li>
+      <p>How does Kafka Streams keep state and offsets consistent without a coordinator?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Every state change is written to a compacted changelog topic, and output, changelog writes and offsets commit in one transaction. Recovery replays the changelog then resumes from the committed offsets. See <a href="#streams">the changelog</a>.</p></div></details>
+    </li>
+    <li>
+      <p>What is the sizing formula for stateful jobs, and what is the usual cause of a job failing in its second month?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Keys times bytes per key times retention. Unbounded keys: a join or deduplication set with no expiry. See <a href="#sizing">state at GridDP</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>Operator state and input offsets must be snapshotted at one consistent point, or replay loses or duplicates records.</li>
+    <li>Flink flows barriers through the job and snapshots each operator when the barrier has arrived on every input, asynchronously and incrementally. Alignment is the cost; unaligned checkpoints relieve it.</li>
+    <li>Kafka Streams writes state to a changelog topic and commits it with offsets in one transaction. Size state as keys times bytes times retention, and bound every factor.</li>
+  </ul>
+  <p><a href="07-end-to-end-exactly-once.html">Chapter 07</a> extends the snapshot past the processor's edge, to the sink.</p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/stateful-stream-processing/" target="_blank" rel="noopener"><strong>Stateful Stream Processing</strong></a> — Apache Flink documentation. Barriers, alignment, asynchronous snapshots, recovery and the exactly-once definition.</li>
+    <li><a href="https://nightlies.apache.org/flink/flink-docs-stable/docs/learn-flink/fault_tolerance/" target="_blank" rel="noopener"><strong>Fault Tolerance via State Snapshots</strong></a> — Apache Flink documentation. The tutorial version, with the at-least-once and unaligned options.</li>
+    <li><a href="https://arxiv.org/abs/1506.08603" target="_blank" rel="noopener"><strong>Lightweight Asynchronous Snapshots for Distributed Dataflows</strong></a> — Carbone, Fóra, Ewen, Haridi and Tzoumas, 2015. The paper behind Flink's checkpointing.</li>
+    <li><a href="https://kafka.apache.org/documentation/streams/architecture" target="_blank" rel="noopener"><strong>Kafka Streams Architecture</strong></a> — Apache Kafka documentation. Tasks, state stores, changelog topics, standby replicas and fault tolerance.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

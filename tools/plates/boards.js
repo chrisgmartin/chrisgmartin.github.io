@@ -602,6 +602,26 @@
     d.note(52,262,'each fact: source + time + who may see it',{size:11});d.ring(28,246,336,34,{red:1});
   };
   
+B['data-engineering/the-log-and-stream-processing']=function(d){
+    d.title('One log, many readers, two clocks');
+    var l=d.box(20,120,220,44,'the log  →  →  →  →  →',{size:11,wash:1});
+    var r=[d.box(290,40,90,36,'alerts',{size:10.5}),d.box(290,96,90,36,'lake',{size:10.5}),d.box(290,152,90,36,'cache',{size:10.5}),d.box(290,208,90,36,'billing',{size:10.5})];
+    for(var i=0;i<4;i++){d.connect(l,r[i]);}
+    d.text(130,108,'offset = where each reader is',{size:10});
+    d.box(20,210,100,40,'happened\n14:03',{size:10});d.box(140,210,100,40,'arrived\n14:41',{size:10,red:1});
+    d.arrow(120,230,140,230,{red:1});d.text(130,268,'the gap is unbounded',{size:10});
+    d.note(200,300,'rebuild any reader from the log · effect on state happens once',{size:9.5});
+  };
+B['data-platform/open-table-formats-internals']=function(d){
+    d.title('Files below, metadata above, one swap between');
+    var f=[];for(var i=0;i<5;i++){f.push(d.box(28+i*70,236,56,40,'file '+(i+1),{size:9.5}));}
+    var a=d.box(40,120,130,56,'metadata v12\nfiles 1 2 3 4',{size:10.5}),b=d.box(230,120,130,56,'metadata v13\nfiles 1 2 3 5',{size:10.5,wash:1});
+    d.connect(a,f[0]);d.connect(a,f[3]);d.connect(b,f[0]);d.connect(b,f[4]);
+    var c=d.box(140,50,120,36,'current →',{size:11,red:1});
+    d.arrow(230,86,290,118,{red:1});d.arrow(170,86,110,118,{dash:1});
+    d.text(330,72,'one atomic swap',{size:10});d.text(60,72,'was',{size:10});
+    d.note(200,300,'immutable files · a version names the set · the swap is the commit',{size:9.5});
+  };
 B['data-platform/ooda-loops-case-study-prep']=function(d){
     d.title('What is, what should be, and the gap between');
     var c=d.box(20,70,120,56,'current state\nfacts + sources',{size:10.5}),w=d.box(260,70,120,56,'intended state\nnumber + date',{size:10.5,wash:1});

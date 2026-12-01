@@ -41,6 +41,8 @@
     <a href="#tableformats">Table formats &amp; the lakehouse</a>
     <a href="#warehouse">Warehouse vs lake vs lakehouse</a>
     <a href="#spark">Spark: skew, shuffle, spill, broadcast</a>
+    <a href="#remote-shuffle">Shuffle at scale: remote shuffle</a>
+    <a href="#smb">Bucketed joins: sort-merge-bucket</a>
     <a href="#streaming">Streaming architectures</a>
     <a href="#decision">Batch vs micro-batch vs streaming</a>
     <a href="#cost">Cost/performance &amp; multi-region</a>
@@ -113,6 +115,8 @@
     <span class="callout-label">The one-liner that lands</span>
     <p>"Table formats give me ACID and time-travel on object storage, so my incremental <code>MERGE</code> (<a href="05-incremental-processing.html">Chapter 05</a>) is transactional, my WAP publish is an atomic snapshot swap, and I can restate a partition and still reproduce any prior version for reconciliation (<a href="06-reconciliation-and-validation.html">Chapter 06</a>)." That ties scale back to correctness — exactly the synthesis staff interviews want.</p>
   </div>
+
+  <p>The metadata designs behind these claims, and the maintenance they need, are the subject of the <a href="../../data-platform/open-table-formats-internals/index.html">Open Table Formats guide</a>.</p>
 </section>
 
 <section id="warehouse">
@@ -146,6 +150,33 @@
   </div>
 </section>
 
+<section id="remote-shuffle">
+  <h2>Shuffle at scale: remote shuffle services</h2>
+  <p>The fixes above tune one job. Past a certain fleet size the shuffle itself becomes an infrastructure problem, and the reason is where shuffle data lives. In classic Spark each mapper writes its shuffle output to the local disk of its executor and reducers fetch it from there. Three things go wrong as the cluster grows. Every executor's SSD takes the full write volume of every job that runs on it, and Uber's platform team reported in 2022 that at their scale the disks wore out in about six months. Losing an executor loses its shuffle files, so a node failure recomputes whole stages. And dynamic allocation cannot release an idle executor that still holds shuffle data a reducer may need, so clusters stay bigger than their compute needs.</p>
+  <p>The answer in every large deployment is to move shuffle data off the compute nodes into a <strong>remote shuffle service</strong>. Uber's design: mappers stream their output for each reduce partition to a shuffle server responsible for that partition, which appends it to one file; reducers then read one sequential file from one server instead of fetching fragments from every mapper's disk. Data is replicated to a second server, retained for 36 hours, and the servers are storage-heavy nodes (Uber cited 80 vCores, 384 GB and 16 TB each) that the compute fleet no longer needs to carry. The same shape exists in <strong>Apache Celeborn</strong> and <strong>Apache Uniffle</strong>, and in Spark's own push-based shuffle (LinkedIn's Magnet, in Spark 3.2), which pushes and merges shuffle blocks on external shuffle services rather than leaving them on executors.</p>
+  <div class="callout tip">
+    <span class="callout-label">The trade, stated plainly</span>
+    <p>Remote shuffle adds a network hop and a service to run. It removes SSD wear on compute nodes, stage recomputation on executor loss, the random-read storm of reducers fetching from hundreds of mappers, and the dynamic-allocation lock-in. Below a few hundred nodes the local shuffle is fine and the service is overhead; above it, the service is what keeps the fleet elastic. In an interview, name the threshold and the three failure modes rather than the product.</p>
+  </div>
+</section>
+
+<section id="smb">
+  <h2>Bucketed joins: sort-merge-bucket</h2>
+  <p>The other way to win the shuffle is not to do it. If both sides of a join were written <em>already bucketed and sorted by the join key</em>, the join reads matching buckets from each side and merges them in one pass with no shuffle at all. That is a <strong>sort-merge-bucket (SMB) join</strong>, and it moves the cost from every join to the one write that produces each side.</p>
+
+  <div class="flow">  SORT-MERGE-BUCKET — pay at write, join without a shuffle
+  write side A: hash(user_id) % 256 → bucket, sorted by user_id within each bucket
+  write side B: hash(user_id) % 1024 → bucket, sorted by user_id within each bucket
+                      A bucket 7  ──┐
+                      B bucket 7   ─┼─▶ merge (both sorted) ─▶ joined rows
+                      B bucket 263 ─┤      no shuffle, no sort at read
+                      B bucket 519 ─┤
+                      B bucket 775 ─┘   power-of-two counts: 256 vs 1024 still line up</div>
+
+  <p>Spotify's 2021 account of the Wrapped 2020 pipeline is the reference case. Joining about a petabyte of listening history against per-user datasets on Dataflow, the team wrote every input bucketed and sorted by user id, using power-of-two bucket counts so that a 256-bucket side joins a 1,024-bucket side (each bucket of the smaller side merges with four of the larger). Hot keys were sharded into several buckets. They reported roughly half the Dataflow cost of the shuffle-based version and avoided standing up a Bigtable cluster, which at the previous year's scale had reached 1,500 nodes, for lookups.</p>
+  <p>The idea is older than the post and lives in every engine: Hive bucketed tables, Spark's <code>bucketBy</code>, and in table formats as a <code>bucket[N]</code> partition transform plus a sort order, which Spark 3.3's storage-partitioned joins exploit for Iceberg tables. The conditions are that both sides agree on the key, the hash and compatible bucket counts, and that writers pay the sort. It is the right tool for a join that runs daily between the same two large tables, and the wrong one for an ad hoc join, where the write-side cost is never recovered.</p>
+</section>
+
 <section id="streaming">
   <h2>Streaming architectures</h2>
   <p>When freshness requirements drop below the batch interval, you move to streaming — and inherit a different set of scale concerns. <strong>Kafka</strong> is the usual backbone:</p>
@@ -166,6 +197,8 @@
     </tbody>
   </table>
   <p>Both realize <strong>exactly-once sinks</strong> the same way conceptually — checkpoint the input position and commit the output <em>transactionally together</em>, which is the streaming twin of the effectively-once/outbox story in <a href="07-reliability-and-observability.html">Chapter 07</a>. And the watermark, allowed-lateness, and windowing machinery here is exactly the late-arriving-data model from <a href="04-late-arriving-data.html">Chapter 04</a> — streaming state is where those concepts become infrastructure rather than SQL.</p>
+
+  <p>The <a href="../the-log-and-stream-processing/index.html">Log and Stream Processing guide</a> builds these architectures up from the append-only log, with the watermark, checkpoint and exactly-once mechanics each one relies on.</p>
 </section>
 
 <section id="decision">
@@ -290,6 +323,9 @@ Rule: choose the SLOWEST tier that meets the freshness SLA. Earn the complexity.
     <li><a href="https://iceberg.apache.org/docs/latest/evolution/" target="_blank" rel="noopener"><strong>Iceberg: Evolution</strong></a> — Apache Iceberg docs. Schema and partition evolution without rewriting data.</li>
     <li><a href="https://www.cidrdb.org/cidr2021/papers/cidr2021_paper17.pdf" target="_blank" rel="noopener"><strong>Lakehouse: A New Generation of Open Platforms</strong></a> — Armbrust et al., CIDR, 2021. The case for table-format metadata over object storage as one platform.</li>
     <li><a href="https://spark.apache.org/docs/latest/sql-performance-tuning.html" target="_blank" rel="noopener"><strong>Spark SQL Performance Tuning</strong></a> — Apache Spark docs. Broadcast joins, adaptive query execution and skew join handling.</li>
+    <li><a href="https://www.uber.com/blog/ubers-highly-scalable-and-distributed-shuffle-as-a-service/" target="_blank" rel="noopener"><strong>Uber's Highly Scalable and Distributed Shuffle as a Service</strong></a> — Mayank Bansal, Bo Yang and Hitesh Bhosale, Uber Engineering, 2022. SSD wear, the one-server-per-partition design and the node specification quoted in the shuffle section.</li>
+    <li><a href="https://engineering.atspotify.com/2021/02/how-spotify-optimized-the-largest-dataflow-job-ever-for-wrapped-2020/" target="_blank" rel="noopener"><strong>How Spotify Optimized the Largest Dataflow Job Ever for Wrapped 2020</strong></a> — Spotify Engineering, 2021. Sort-merge-bucket joins, power-of-two buckets, skew sharding and the cost result.</li>
+    <li><a href="https://celeborn.apache.org/docs/latest/" target="_blank" rel="noopener"><strong>Apache Celeborn documentation</strong></a> — Apache Celeborn. An open-source remote shuffle service for Spark and Flink with the same shape as Uber's.</li>
     <li><a href="https://kafka.apache.org/documentation/#semantics" target="_blank" rel="noopener"><strong>Kafka: Message Delivery Semantics</strong></a> — Apache Kafka docs. Ordering within a partition and the delivery guarantees Kafka offers.</li>
   </ul>
 </section>
