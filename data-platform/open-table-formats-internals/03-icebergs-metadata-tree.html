@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Iceberg's Metadata Tree — Open Table Formats — Internals</title>
+<!-- HEAD:seo -->
+<meta name="description" content="Metadata file, manifest list, manifests, data files: how a scan is planned by pruning at each layer and how a commit swaps one pointer.">
+<link rel="canonical" href="https://christopherm.xyz/data-platform/open-table-formats-internals/03-icebergs-metadata-tree">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Iceberg&#x27;s Metadata Tree — Open Table Formats — Internals">
+<meta property="og:description" content="Metadata file, manifest list, manifests, data files: how a scan is planned by pruning at each layer and how a commit swaps one pointer.">
+<meta property="og:url" content="https://christopherm.xyz/data-platform/open-table-formats-internals/03-icebergs-metadata-tree">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#tree">A tree with the table at the root</a>
+    <a href="#planning">Planning a scan by pruning downwards</a>
+    <a href="#commit">A commit is one check-and-put</a>
+    <a href="#sequence">Sequence numbers: ordering without a log</a>
+    <a href="#partitioning">Hidden partitioning and partition evolution</a>
+    <a href="#versions">Format versions</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="02-the-delta-transaction-log.html">← Previous: The Delta Transaction Log</a>
+    <a href="04-deletes-rewrite-or-record.html">Next: Deletes: Rewrite or Record →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section B · Three designs</span>
+  <h1>Iceberg's Metadata Tree</h1>
+  <p class="subtitle">Metadata file, manifest list, manifests, data files: how a scan is planned by pruning at each layer and how a commit swaps one pointer.</p>
+</header>
+
+<section id="tree">
+  <h2>A tree with the table at the root</h2>
+  <p>Iceberg keeps no log to replay. The current state of a table is one file, the table metadata file, named <code>v12.metadata.json</code> or <code>00012-&lt;uuid&gt;.metadata.json</code> depending on the catalog. It holds the schema (all versions of it, each with an id), the partition specs, the sort orders, the table properties, and a list of snapshots. Each snapshot is a complete table state: an id, a parent id, a timestamp, a sequence number, a summary of the operation that produced it, and a path to one manifest list.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 360" role="img" aria-label="Iceberg metadata tree: catalog pointer, metadata file with snapshots, manifest list, manifests with column stats, data files"><defs><marker id="iceberg-tree-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="40" y="20" width="170" height="44" rx="5" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.6"/><text x="125.0" y="40" text-anchor="middle" font-size="11.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="125.0" dy="0">catalog entry</tspan></text><text x="125.0" y="56" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="125.0" dy="0">db.gpu_telemetry → v12</tspan></text><rect x="40" y="100" width="170" height="70" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="125.0" y="120" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="125.0" dy="0">v12.metadata.json</tspan></text><text x="125.0" y="136" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="125.0" dy="0">schemas, specs, snapshots,</tspan><tspan x="125.0" dy="13.75">current-snapshot-id</tspan></text><line x1="125.0" y1="68.0" x2="125.0" y2="95.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#iceberg-tree-ah)"/><rect x="280" y="100" width="180" height="70" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="370.0" y="120" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="370.0" dy="0">manifest list</tspan></text><text x="370.0" y="136" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="370.0" dy="0">one row per manifest:</tspan><tspan x="370.0" dy="13.75">partition bounds, file counts</tspan></text><line x1="214.0" y1="135.0" x2="275.0" y2="135.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#iceberg-tree-ah)"/><text x="244.5" y="124" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="244.5" dy="0">snapshot 7 →</tspan></text><rect x="530" y="40" width="170" height="60" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="615.0" y="60" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="615.0" dy="0">manifest A</tspan></text><text x="615.0" y="76" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="615.0" dy="0">hours 00–11, 240 files</tspan></text><rect x="530" y="120" width="170" height="60" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="615.0" y="140" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="615.0" dy="0">manifest B</tspan></text><text x="615.0" y="156" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="615.0" dy="0">hours 12–23, 236 files</tspan></text><rect x="530" y="200" width="170" height="60" rx="5" style="fill:transparent;stroke:var(--border-strong);stroke-width:1.2"/><text x="615.0" y="220" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="615.0" dy="0">manifest C (deletes)</tspan></text><text x="615.0" y="236" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="615.0" dy="0">4 position-delete files</tspan></text><line x1="463.9" y1="110.1" x2="525.2" y2="93.8" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#iceberg-tree-ah)"/><line x1="464.0" y1="140.8" x2="525.0" y2="144.5" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#iceberg-tree-ah)"/><line x1="463.7" y1="171.3" x2="533.0" y2="198.2" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#iceberg-tree-ah)"/><text x="615" y="290" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="615" dy="0">each manifest row = one data file:</tspan></text><text x="615" y="306" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="615" dy="0">path · partition · rows · bytes</tspan></text><text x="615" y="322" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="615" dy="0">min/max/nulls per column</tspan></text><rect x="290" y="240" width="24" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1"/><rect x="320" y="240" width="24" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1"/><rect x="350" y="240" width="24" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1"/><rect x="380" y="240" width="24" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1"/><rect x="410" y="240" width="24" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1"/><rect x="440" y="240" width="24" height="30" rx="3" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1"/><text x="370" y="290" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="370" dy="0">data files (parquet)</tspan></text><path d="M 560 100 C 500 160, 420 200, 380 236" style="fill:none;stroke:var(--border-strong);stroke-width:1.2" stroke-dasharray="3 3" marker-end="url(#iceberg-tree-ah)"/><text x="40" y="220" text-anchor="start" font-size="10" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="40" dy="0">older snapshots 1–6 keep</tspan></text><text x="40" y="236" text-anchor="start" font-size="10" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="40" dy="0">their own manifest lists</tspan></text><text x="40" y="252" text-anchor="start" font-size="10" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="40" dy="0">until expired</tspan></text><text x="360" y="348" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">a scan prunes at each level and never lists a directory</tspan></text></svg><figcaption>Iceberg's metadata tree: a catalog entry points at the current metadata file; each snapshot points at a manifest list; the manifest list names manifests with partition summaries; each manifest names data and delete files with per-column statistics.</figcaption></figure>
+  <p>The manifest list is an Avro file with one row per manifest: its path, the partition spec it uses, the snapshot that added it, counts of added, existing and deleted files and rows, and for each partition field a summary with the lower bound, the upper bound and whether any value is null. A manifest is another Avro file with one row per data or delete file: path, format, partition values, record count, file size, and per-column maps of sizes, value counts, null counts, NaN counts, lower bounds and upper bounds. The data files are Parquet, ORC or Avro and know nothing about any of this.</p>
+  <p>So a snapshot is a tree three levels deep, and the current table is whichever snapshot the metadata file marks as current. Every level is immutable once written. A new commit writes new manifests for the files it adds, a new manifest list that references those plus the unchanged existing manifests, and a new metadata file whose snapshot list has one more entry.</p>
+</section>
+
+<section id="planning">
+  <h2>Planning a scan by pruning downwards</h2>
+  <p>The tree is designed so that a query touches as little of it as possible. Take a GridDP query: GPU temperatures for serial <code>GD-7F21</code> between 14:00 and 15:00 on 14 October, against <code>gpu_telemetry</code> partitioned by hour.</p>
+  <ol>
+    <li><strong>Metadata file.</strong> One read. It gives the current snapshot and the manifest list path.</li>
+    <li><strong>Manifest list.</strong> One read. Each manifest row carries lower and upper bounds for the hour partition field. Manifests whose range excludes 14 October 14:00 are dropped without being opened. For a year-old table with one manifest per day of writes, that is one manifest kept out of several hundred.</li>
+    <li><strong>Manifest.</strong> One read per surviving manifest. Each data file row carries the partition value (skip the other 23 hours) and per-column bounds. The <code>serial</code> column's lower and upper bounds eliminate every file whose range does not include <code>GD-7F21</code>. If the writer sorted files by serial within the hour, that is nearly all of them.</li>
+    <li><strong>Data files.</strong> Only the survivors are opened, and the Parquet footer's row-group statistics prune again inside each.</li>
+  </ol>
+  <p>Three small reads and a handful of data files, with no directory ever listed. This is the property Netflix built Iceberg for: planning time that depends on how many files match, not on how many files exist. The property is conditional on two things the writer controls: manifests that cover narrow partition ranges, and data files whose column bounds are narrow, which means sorting or clustering within partitions. <a href="07-keeping-a-table-healthy.html">Chapter 07</a> returns to both.</p>
+</section>
+
+<section id="commit">
+  <h2>A commit is one check-and-put</h2>
+  <p>Where Delta races for the next file name, Iceberg races for a catalog entry. The catalog, whatever it is (a Hive metastore, Glue, a REST service, a JDBC database), stores one thing per table: the path of the current metadata file. The specification describes the commit as a loop. Read the current metadata, version V. Write your new manifests, manifest list and a new metadata file for version V+1 under a unique name. Ask the catalog to swap the pointer from V's file to V+1's, as a single check-and-put that fails if the pointer no longer says V. On failure, re-read the new current metadata, re-check your operation against it, and try again from the metadata-writing step; the data files you wrote are reused.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 220" role="img" aria-label="An Iceberg commit: write data, manifests, manifest list and a new metadata file, then one check-and-put on the catalog pointer, retrying metadata only on failure"><defs><marker id="iceberg-commit-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="20" y="40" width="150" height="70" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="95.0" y="60" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="95.0" dy="0">write data files</tspan></text><text x="95.0" y="76" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="95.0" dy="0">parquet</tspan></text><rect x="198" y="40" width="150" height="70" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="273.0" y="60" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="273.0" dy="0">write manifests + list</tspan></text><text x="273.0" y="76" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="273.0" dy="0">avro</tspan></text><rect x="376" y="40" width="150" height="70" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="451.0" y="60" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="451.0" dy="0">write v13.metadata.json</tspan></text><text x="451.0" y="76" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="451.0" dy="0">unique name</tspan></text><rect x="554" y="40" width="150" height="70" rx="5" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.6"/><text x="629.0" y="60" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="629.0" dy="0">catalog: swap v12 → v13</tspan></text><text x="629.0" y="76" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="629.0" dy="0">check-and-put</tspan></text><line x1="174.0" y1="75.0" x2="193.0" y2="75.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#iceberg-commit-ah)"/><line x1="352.0" y1="75.0" x2="371.0" y2="75.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#iceberg-commit-ah)"/><line x1="530.0" y1="75.0" x2="549.0" y2="75.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#iceberg-commit-ah)"/><path d="M 630 110 L 630 160 L 272 160 L 272 114" style="fill:none;stroke:var(--text-muted);stroke-width:1.2" stroke-dasharray="4 3" marker-end="url(#iceberg-commit-ah)"/><text x="450" y="154" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="450" dy="0">pointer moved? re-validate, rewrite metadata, retry</tspan></text><text x="95" y="140" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="95" dy="0">kept on retry</tspan></text><text x="360" y="200" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">readers see v12 or v13, never anything between</tspan></text></svg><figcaption>An Iceberg commit: write data files, write new manifests and a manifest list, write a new metadata file, then one check-and-put on the catalog pointer. If the pointer moved, re-validate and retry the metadata step only.</figcaption></figure>
+  <p>The older file-system catalog, which committed by renaming a metadata file into place, is deprecated and the spec calls it unsafe on object stores. In practice every production Iceberg deployment commits through a catalog with a real transactional store behind it. That is the structural difference from classic Delta: Iceberg never needed the file system to provide atomicity, because the catalog does.</p>
+  <p>Validation on retry is per operation type, and the spec is precise about it. An append has no requirements; it cannot conflict. A replace (compaction, overwrite) must verify that the files it is deleting are still in the table. A delete must verify its target files are still present. A schema or partition spec change must verify the schema has not changed under it. The practical reading is the same as Delta's: appends always get through, compaction loses to anything that touched its input files, and two row-level deletes on the same file cannot both win.</p>
+</section>
+
+<section id="sequence">
+  <h2>Sequence numbers: ordering without a log</h2>
+  <p>Format version 2 added one number that does the ordering work a log would otherwise do. Each snapshot is optimistically assigned the next sequence number when the commit is attempted, and reassigned if the commit retries. Manifests and the files in them inherit the snapshot's sequence number; files that were already in the table keep the number they were added under. The result is that every data file and every delete file carries a number saying when, in commit order, it joined the table.</p>
+  <p>That number is what makes row-level deletes correct. A delete file written in snapshot 40 must not apply to a data file added in snapshot 41, even if both land in the same partition. The rule, worked through in <a href="04-deletes-rewrite-or-record.html">chapter 04</a>, is that equality deletes apply to data files with a strictly lower sequence number and position deletes to files with a lower or equal one. Without sequence numbers a reader would have to consult the snapshot history to know which deletes to apply to which files; with them it is a comparison of two integers in the manifest.</p>
+</section>
+
+<section id="partitioning">
+  <h2>Hidden partitioning and partition evolution</h2>
+  <p>In Hive-style tables the partition column was a real column the writer had to compute and the reader had to filter on: a query on <code>event_time</code> that forgot to also filter on <code>dt</code> scanned the whole table. Iceberg records partitioning as a transform applied to a source column, and the transforms are a fixed set: identity, <code>bucket[N]</code> (a Murmur3 hash modulo N), <code>truncate[W]</code>, and <code>year</code>, <code>month</code>, <code>day</code>, <code>hour</code> on timestamps and dates. The writer applies the transform to produce the partition value; the planner applies it to the query's predicate on the source column to derive a partition predicate. The user filters on <code>event_time</code> and gets partition pruning on <code>hour(event_time)</code> for free. The partition column does not exist as data.</p>
+  <p>Because the spec is stored in metadata with an id, it can change. <code>gpu_telemetry</code> started partitioned by day; when the fleet grew and daily partitions passed 2 GB, GridDP switched to hourly. Old data files keep the daily spec, new files get the hourly one, the manifest list records which spec each manifest uses, and the planner prunes each manifest with its own spec. No rewrite, no second table, no reader change. Partition evolution is the single most-cited reason teams choose Iceberg for long-lived tables, and it falls directly out of putting partitioning in metadata rather than in directory names.</p>
+</section>
+
+<section id="versions">
+  <h2>Format versions</h2>
+  <p>Version 1 is append-and-overwrite tables with the metadata tree above; it has no row-level deletes. Version 2 added delete files, sequence numbers and the manifest fields that support them. Version 3 added deletion vectors in place of new position delete files, row lineage (a stable row id and a last-updated sequence number carried by every row), default column values, and new types including nanosecond timestamps, geometry and variant. A version 4 draft under discussion replaces the manifest list with a root manifest, allows relative paths, and forbids new equality deletes. As with Delta's features, raising a table's format version is a decision for every engine that reads it, and every engine lags the spec by a different amount.</p>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>Name the four levels of Iceberg's metadata tree and what each one stores about the level below it.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Metadata file (schemas, specs, snapshot list, current snapshot); manifest list (one row per manifest with partition-field bounds and file counts); manifest (one row per data or delete file with partition values and per-column stats); data and delete files. See <a href="#tree">the tree</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Walk through how a query on one serial in one hour is planned, and say which statistic prunes at each level.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Manifest list: partition-field bounds drop manifests outside the hour. Manifest: partition values drop other hours, column lower and upper bounds for <code>serial</code> drop files that cannot hold it. Data file: Parquet row-group stats prune inside. See <a href="#planning">planning</a>.</p></div></details>
+    </li>
+    <li>
+      <p>What is the single atomic operation in an Iceberg commit, and what gets reused when it fails?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>A check-and-put on the catalog's pointer from the old metadata file to the new one. On failure the writer re-reads, re-validates and rewrites only the metadata; the data files are kept. See <a href="#commit">the commit</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why does Iceberg need sequence numbers, and what inherits them?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>To order delete files against data files without a log: a delete must not apply to a file added after it. Snapshots are assigned the number at commit; their manifests and files inherit it. See <a href="#sequence">sequence numbers</a>.</p></div></details>
+    </li>
+    <li>
+      <p>GridDP changes <code>gpu_telemetry</code> from daily to hourly partitions. What happens to the existing data files?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Nothing. They keep the daily spec; new files get the hourly spec; each manifest records its spec id and the planner prunes each with its own. No rewrite. See <a href="#partitioning">partition evolution</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>An Iceberg snapshot is a three-level tree with statistics at every level, built so a scan prunes downwards and never lists a directory.</li>
+    <li>A commit writes new metadata off to the side and swaps one catalog pointer with check-and-put. Appends never conflict; replaces and deletes must re-validate their inputs.</li>
+    <li>Sequence numbers order deletes against data without a log. Hidden partitioning and spec evolution follow from storing partitioning as metadata.</li>
+  </ul>
+  <p><a href="04-deletes-rewrite-or-record.html">Chapter 04</a> is where the two designs diverge most: how each one changes a row it cannot edit.</p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://iceberg.apache.org/spec/" target="_blank" rel="noopener"><strong>Iceberg Table Spec</strong></a> — Apache Iceberg. The specification for versions 1 to 3 with the version 4 draft. The sections to read closely are Snapshots, Manifests, Manifest Lists, Sequence Numbers, Partition Transforms, and Commit Conflict Resolution and Retry.</li>
+    <li><a href="https://iceberg.apache.org/terms/" target="_blank" rel="noopener"><strong>Iceberg Terms</strong></a> — Apache Iceberg. Short definitions of snapshot, manifest list, manifest, data file and delete file, useful as a one-page map of the tree.</li>
+    <li><a href="https://iceberg.apache.org/docs/latest/evolution/" target="_blank" rel="noopener"><strong>Evolution</strong></a> — Apache Iceberg documentation. Schema, partition and sort-order evolution and what each changes in metadata.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

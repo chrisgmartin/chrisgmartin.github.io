@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Start Here — The Log and Stream Processing</title>
+<!-- HEAD:seo -->
+<meta name="description" content="Who this guide is for, the GridDP event streams it follows, and the three ideas that hold stream processing together.">
+<link rel="canonical" href="https://christopherm.xyz/data-engineering/the-log-and-stream-processing/00-START-HERE">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Start Here — The Log and Stream Processing">
+<meta property="og:description" content="Who this guide is for, the GridDP event streams it follows, and the three ideas that hold stream processing together.">
+<meta property="og:url" content="https://christopherm.xyz/data-engineering/the-log-and-stream-processing/00-START-HERE">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#who">Who this guide is for</a>
+    <a href="#griddp">The running example: GridDP's streams</a>
+    <a href="#ideas">Three ideas to keep in mind</a>
+    <a href="#how-to-read">How to read it</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="01-the-log.html">Next: The Log →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section A · The log</span>
+  <h1>Start Here</h1>
+  <p class="subtitle">Who this guide is for, the GridDP event streams it follows, and the three ideas that hold stream processing together.</p>
+</header>
+
+<section id="who">
+  <h2>Who this guide is for</h2>
+  <p>You have run Kafka, or something like it, and written a consumer or a Flink job. You know the words: partitions, offsets, watermarks, exactly-once. This guide is for the point where the words stop explaining the behaviour: why a consumer saw a record twice, why a window closed before its data arrived, why "exactly-once" did not stop duplicates in the warehouse, why the same event stream produces different totals from two jobs. It assumes the <a href="../data-systems-design/04-change-data-capture.html">CDC chapter</a> and <a href="../data-systems-design/05-batch-vs-streaming.html">batch-versus-streaming chapter</a> of the systems-design guide as the level of prerequisite.</p>
+  <p>The guide builds from one structure, the append-only log, through the four essays that explained what it is for (Kreps on the log, Kleppmann on derived data, Akidau on time, and the Confluent team on exactly-once), to the mechanisms that make a stream processor correct, and ends with a design walkthrough that uses all of it. It is written so you can derive the behaviour of a system from its mechanism rather than recall it, because that is what a design interview and a 3 a.m. incident both ask for.</p>
+</section>
+
+<section id="griddp">
+  <h2>The running example: GridDP's streams</h2>
+  <p>GridDP is the site's made-up GPU marketplace that also runs a fleet of 600 servers, 8 GPUs each, across Dallas, Reno and Amsterdam. Its tables are followed in the <a href="../../data-platform/open-table-formats-internals/index.html">table formats guide</a>; this guide follows the streams that feed them.</p>
+  <table>
+    <thead><tr><th>Stream</th><th>Shape</th><th>What it stresses</th></tr></thead>
+    <tbody>
+      <tr><td><code>gpu.telemetry</code></td><td>One record per GPU every 10 seconds: 4,800 GPUs, about 480 records a second, 41 million a day, each a few hundred bytes. Keyed by GPU serial. Produced by an agent on each server with a local clock.</td><td>Time. Agents buffer when a site's uplink drops, so records arrive minutes late with old event times. Every window over this stream has to decide how long to wait.</td></tr>
+      <tr><td><code>marketplace.orders</code></td><td>Change events from the marketplace's Postgres, captured from its replication log: inserts, updates and cancellations of orders, a few hundred a minute. Keyed by order id.</td><td>Derived data and delivery guarantees. Billing, the lake and a cache all consume it, and a duplicated or reordered update is a wrong invoice.</td></tr>
+      <tr><td><code>incidents</code></td><td>Opened, updated and closed incidents from the ticketing system, a few hundred a day. Keyed by incident id.</td><td>Joins across streams with very different rates, and state that must survive a restart.</td></tr>
+    </tbody>
+  </table>
+  <p>Every number is a teaching fixture. The telemetry rate is small by industry standards and large enough that every mistake in the guide has a visible cost.</p>
+</section>
+
+<section id="ideas">
+  <h2>Three ideas to keep in mind</h2>
+  <ol>
+    <li><strong>The log is the source of truth and everything else is derived.</strong> A database table, a search index, a cache, a dashboard total and a lakehouse table are all functions of the sequence of events that produced them. Keep the sequence, and any of them can be rebuilt. Lose it, and each is a copy with no way to check the others.</li>
+    <li><strong>Time is two things.</strong> When an event happened and when the system saw it are different clocks, and the gap between them is unbounded. Every correct stream computation names which clock it uses and what it does about the gap. Most incorrect ones assume the gap is zero.</li>
+    <li><strong>Exactly-once is a property of state, not of delivery.</strong> Messages can always be delivered twice; networks guarantee it. What can be made exact is the effect: a record changes the state once, however many times it is read. Every mechanism in Section C is a way of making a second delivery have no effect.</li>
+  </ol>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 280" role="img" aria-label="One log feeding many derived views, two clocks on every record, and the rule that a record changes state once"><defs><marker id="three-ideas-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="20" y="90" width="150" height="100" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="95.0" y="110" text-anchor="middle" font-size="12.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="95.0" dy="0">the log</tspan></text><text x="95.0" y="126" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="95.0" dy="0">ordered · append-only</tspan><tspan x="95.0" dy="13.75">offsets</tspan></text><rect x="230" y="30" width="130" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="295.0" y="53.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="295.0" dy="0">cache</tspan></text><line x1="173.6" y1="104.6" x2="246.0" y2="72.1" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#three-ideas-ah)"/><rect x="230" y="90" width="130" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="295.0" y="113.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="295.0" dy="0">search index</tspan></text><line x1="174.0" y1="128.2" x2="225.1" y2="120.5" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#three-ideas-ah)"/><rect x="230" y="150" width="130" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="295.0" y="173.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="295.0" dy="0">dashboard</tspan></text><line x1="174.0" y1="151.8" x2="225.1" y2="159.5" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#three-ideas-ah)"/><rect x="230" y="210" width="130" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="295.0" y="233.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="295.0" dy="0">lake table</tspan></text><line x1="173.6" y1="175.4" x2="246.0" y2="207.9" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#three-ideas-ah)"/><text x="295" y="268" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="295" dy="0">derived: rebuild any of them from the log</tspan></text><line x1="400" y1="20" x2="400" y2="260" style="stroke:var(--border-strong);stroke-width:0.8" stroke-dasharray="3 4"/><text x="560" y="44" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="560" dy="0">two clocks</tspan></text><rect x="430" y="60" width="260" height="44" rx="4" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1"/><text x="560" y="78" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="560" dy="0">event time 14:03:10</tspan></text><text x="560" y="94" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="560" dy="0">processing time 14:41:52</tspan></text><text x="560" y="124" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="560" dy="0">the gap is unbounded</tspan></text><text x="560" y="170" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="560" dy="0">exactly once</tspan></text><rect x="430" y="186" width="260" height="56" rx="4" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.2"/><text x="560" y="206" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="560" dy="0">delivered: 1, 2, 3 … times</tspan></text><text x="560" y="226" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="560" dy="0">effect on state: once</tspan></text></svg><figcaption>One log, many derived views, two clocks, and the rule that the effect of a record on state happens once.</figcaption></figure>
+</section>
+
+<section id="how-to-read">
+  <h2>How to read it</h2>
+  <p>Section A is the log: what it is, why databases are built on one, and how Kafka turns one log into many. Section B is derived data and time: Kleppmann's inside-out database and Akidau's watermarks. Section C is correctness: delivery guarantees, state and checkpoints, and what end-to-end exactly-once requires. Section D puts it together: why batch is the special case, and the design walkthrough on GridDP's telemetry.</p>
+  <p>If you have one hour: 01, 04, 05, 09. If you are preparing for a design interview on streaming, read 05 to 07 closely, because the questions that separate candidates are about duplicates and recovery, not about throughput.</p>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

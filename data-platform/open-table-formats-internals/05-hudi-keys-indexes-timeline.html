@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hudi: Keys, Indexes and the Timeline — Open Table Formats — Internals</title>
+<!-- HEAD:seo -->
+<meta name="description" content="A record key that pins each row to a file group, a timeline of instants, Parquet bases with Avro logs, and the indexes that make upserts fast.">
+<link rel="canonical" href="https://christopherm.xyz/data-platform/open-table-formats-internals/05-hudi-keys-indexes-timeline">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Hudi: Keys, Indexes and the Timeline — Open Table Formats — Internals">
+<meta property="og:description" content="A record key that pins each row to a file group, a timeline of instants, Parquet bases with Avro logs, and the indexes that make upserts fast.">
+<meta property="og:url" content="https://christopherm.xyz/data-platform/open-table-formats-internals/05-hudi-keys-indexes-timeline">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#origin">Where Hudi came from</a>
+    <a href="#keys">Record keys and file groups</a>
+    <a href="#timeline">The timeline</a>
+    <a href="#cow-mor">Copy-on-write and merge-on-read tables</a>
+    <a href="#indexes">Indexes: the lookup that makes upserts cheap</a>
+    <a href="#fit">Where Hudi fits</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="04-deletes-rewrite-or-record.html">← Previous: Deletes: Rewrite or Record</a>
+    <a href="06-catalogs-and-commits.html">Next: Catalogs and Commits →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section B · Three designs</span>
+  <h1>Hudi: Keys, Indexes and the Timeline</h1>
+  <p class="subtitle">A record key that pins each row to a file group, a timeline of instants, Parquet bases with Avro logs, and the indexes that make upserts fast.</p>
+</header>
+
+<section id="origin">
+  <h2>Where Hudi came from</h2>
+  <p>Uber's 2017 engineering post introduced Hoodie, as it was then spelled, with a specific complaint. Uber's Hadoop lake was rebuilt from database snapshots once a day, so a trip record corrected an hour after the trip was not visible to analytics for up to twenty-four hours. The team wanted a storage layer that could apply mutations to data on HDFS in minutes, for workloads that could tolerate about ten minutes of latency, and that could let downstream jobs pull only what had changed since they last ran. Those two requirements, upserts and incremental pulls, are still the whole design. Everything else in Hudi exists to make them fast.</p>
+  <p>The design decision that follows is the one the other two formats do not make: every record has a key, and the key decides which file the record lives in, forever.</p>
+</section>
+
+<section id="keys">
+  <h2>Record keys and file groups</h2>
+  <p>A Hudi table is written with a declared record key (one or more columns) and a partition path. The pair identifies a row. On first write Hudi assigns the row to a <strong>file group</strong>, identified by a file id, and the Hudi documentation states the mapping never changes once the first version of a record is written. A file group is the unit of storage: a sequence of <strong>file slices</strong>, each slice being a base file in Parquet produced at some commit plus zero or more log files written since.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 280" role="img" aria-label="A Hudi file group over time: base Parquet file, log files from later delta commits, then compaction producing a new base and a new file slice"><defs><marker id="hudi-filegroup-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><text x="20" y="30" text-anchor="start" font-size="11" style="font-family:var(--mono);fill:var(--text)"><tspan x="20" dy="0">file group  id = 3f9a…  (keys GD-7F21, GD-7F22, … map here forever)</tspan></text><line x1="40" y1="230" x2="690" y2="230" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#hudi-filegroup-ah)"/><text x="690" y="250" text-anchor="end" font-size="10" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="690" dy="0">timeline →</tspan></text><rect x="40" y="70" width="300" height="130" rx="6" style="fill:transparent;stroke:var(--border-strong);stroke-width:1" stroke-dasharray="4 3"/><text x="60" y="90" text-anchor="start" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="60" dy="0">file slice 1</tspan></text><rect x="60" y="104" width="90" height="70" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="105.0" y="124" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="105.0" dy="0">base</tspan></text><text x="105.0" y="140" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="105.0" dy="0">parquet</tspan><tspan x="105.0" dy="13.75">@ t1 commit</tspan></text><rect x="170" y="110" width="70" height="56" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="205.0" y="130" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="205.0" dy="0">log</tspan></text><text x="205.0" y="146" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="205.0" dy="0">avro @ t2</tspan></text><rect x="250" y="110" width="70" height="56" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="285.0" y="130" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="285.0" dy="0">log</tspan></text><text x="285.0" y="146" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="285.0" dy="0">avro @ t3</tspan></text><line x1="154.0" y1="138.5" x2="165.0" y2="138.4" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#hudi-filegroup-ah)"/><line x1="244.0" y1="138.0" x2="245.0" y2="138.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#hudi-filegroup-ah)"/><text x="390" y="140" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--accent);font-style:italic"><tspan x="390" dy="0">compaction</tspan><tspan x="390" dy="13.12">@ t4</tspan></text><line x1="345" y1="140" x2="435" y2="140" style="stroke:var(--accent);stroke-width:1.4" marker-end="url(#hudi-filegroup-ah)"/><rect x="440" y="70" width="250" height="130" rx="6" style="fill:transparent;stroke:var(--border-strong);stroke-width:1" stroke-dasharray="4 3"/><text x="460" y="90" text-anchor="start" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="460" dy="0">file slice 2</tspan></text><rect x="460" y="104" width="90" height="70" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="505.0" y="124" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="505.0" dy="0">base</tspan></text><text x="505.0" y="140" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="505.0" dy="0">parquet</tspan><tspan x="505.0" dy="13.75">@ t4 commit</tspan></text><rect x="570" y="110" width="70" height="56" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="605.0" y="130" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="605.0" dy="0">log</tspan></text><text x="605.0" y="146" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="605.0" dy="0">avro @ t5</tspan></text><line x1="554.0" y1="138.5" x2="565.0" y2="138.4" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#hudi-filegroup-ah)"/><line x1="105" y1="222" x2="105" y2="238" style="stroke:var(--text-muted);stroke-width:1.2"/><text x="105" y="256" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="105" dy="0">t1</tspan></text><line x1="205" y1="222" x2="205" y2="238" style="stroke:var(--text-muted);stroke-width:1.2"/><text x="205" y="256" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="205" dy="0">t2</tspan></text><line x1="285" y1="222" x2="285" y2="238" style="stroke:var(--text-muted);stroke-width:1.2"/><text x="285" y="256" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="285" dy="0">t3</tspan></text><line x1="505" y1="222" x2="505" y2="238" style="stroke:var(--text-muted);stroke-width:1.2"/><text x="505" y="256" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="505" dy="0">t4</tspan></text><line x1="605" y1="222" x2="605" y2="238" style="stroke:var(--text-muted);stroke-width:1.2"/><text x="605" y="256" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="605" dy="0">t5</tspan></text><text x="360" y="46" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="360" dy="0">snapshot read = base + logs of the latest slice · read-optimised = base only · incremental = since an instant</tspan></text></svg><figcaption>A Hudi file group over time: a base Parquet file, then log files appended by later commits, then compaction producing a new base file and starting a new file slice. The record key always maps to this one group.</figcaption></figure>
+  <p>Because the key decides the file, an upsert is a lookup followed by a write to a known place. There is no scan to find the old row, which is the step Iceberg position deletes require and equality deletes avoid by pushing to the reader. Hudi avoids it with an index.</p>
+  <p>A third declared column, the ordering (historically "precombine") field, breaks ties: when two records with the same key arrive in one batch, or a late record arrives after a newer one, the record with the higher ordering value wins. For GridDP's <code>servers</code> table the key is the serial, the partition is the site, and the ordering field is the source system's update timestamp, so an out-of-order NetBox sync cannot overwrite a newer NetSuite update.</p>
+</section>
+
+<section id="timeline">
+  <h2>The timeline</h2>
+  <p>Hudi's equivalent of Delta's log and Iceberg's snapshot list is the <strong>timeline</strong>, a directory of small files under <code>.hoodie/</code>, one per action per state. An action is identified by an <strong>instant time</strong>, a timestamp such as <code>20261130142501000</code> that increases monotonically across writers and acts as the transaction id. Each action moves through three states: requested, inflight, completed, and the file name encodes both action and state, with completed instants also recording the completion time.</p>
+  <p>The action types tell you what Hudi does to a table:</p>
+  <table>
+    <thead><tr><th>Action</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>commit</code></td><td>A write to a copy-on-write table, or a completed compaction on a merge-on-read table. Produces new base files.</td></tr>
+      <tr><td><code>deltacommit</code></td><td>A write to a merge-on-read table. Appends log files to file groups.</td></tr>
+      <tr><td><code>compaction</code></td><td>Merge log files into their base file, producing a new file slice. Completes as a <code>commit</code>.</td></tr>
+      <tr><td><code>logcompaction</code></td><td>Merge several small log files into one larger log file without touching the base.</td></tr>
+      <tr><td><code>clustering</code></td><td>Rewrite file groups to change layout (sort, size). Completes as a <code>replacecommit</code>.</td></tr>
+      <tr><td><code>clean</code></td><td>Delete old file slices no longer needed by any retained view.</td></tr>
+      <tr><td><code>rollback</code>, <code>savepoint</code>, <code>restore</code></td><td>Undo a failed or unwanted instant; pin a state against cleaning; return to a savepoint.</td></tr>
+    </tbody>
+  </table>
+  <p>A reader resolving the table finds the latest completed instant and, for each file group, the latest file slice as of that instant. Time travel and incremental reads both work by picking a different instant. Hudi 1.0 moved the archived part of the timeline into an LSM-tree layout under <code>.hoodie/timeline/history</code>, in Parquet, so a table with years of instants can still be opened quickly; the active timeline remains small Avro files.</p>
+</section>
+
+<section id="cow-mor">
+  <h2>Copy-on-write and merge-on-read tables</h2>
+  <p>Hudi makes the choice from <a href="04-deletes-rewrite-or-record.html">chapter 04</a> a table type, fixed at creation.</p>
+  <p>A <strong>copy-on-write</strong> table stores only base files. An upsert finds the affected file groups through the index, rewrites each base file with the changes merged in, and commits. Writes are expensive in proportion to the number of file groups touched; reads are plain Parquet scans. The Hudi documentation's trade-off table is blunt: higher update cost, higher write amplification, higher data latency, and the simplest reads.</p>
+  <p>A <strong>merge-on-read</strong> table stores base files plus row-oriented log files, Avro by default. An upsert appends the changed records to the log file of their file group and commits a <code>deltacommit</code>. A <code>compaction</code> instant, scheduled by count of delta commits or by time, merges the logs into a new base file. Three read views follow:</p>
+  <ul>
+    <li><strong>Snapshot</strong>: merge base and log on the fly; latest data, a few minutes behind the writer, at a read cost that grows with log size.</li>
+    <li><strong>Read-optimised</strong>: base files only; as of the last compaction, at Parquet speed.</li>
+    <li><strong>Incremental</strong>: records changed since a given instant, the change-stream view the Uber team originally wanted. Copy-on-write tables support snapshot and incremental; merge-on-read supports all three.</li>
+  </ul>
+  <p>For GridDP, <code>servers</code> is a merge-on-read table with compaction every twenty delta commits: dashboards read the snapshot view, the nightly inventory reconciliation reads read-optimised. The CDC feed into <code>usage_events</code> is also merge-on-read, because fifty updates a second cannot afford to rewrite base files; its compaction runs hourly.</p>
+</section>
+
+<section id="indexes">
+  <h2>Indexes: the lookup that makes upserts cheap</h2>
+  <p>The index answers one question: for this key, which file group? Hudi has shipped several because the right answer depends on the table.</p>
+  <ul>
+    <li><strong>Bloom index.</strong> The 2017 design. Each base file carries a Bloom filter of its keys in the Parquet footer, plus the key range. On write, Hudi loads the filters for the partitions the batch touches, tests each incoming key, and tags it as an update to a candidate file or an insert. False positives cost a file read. Scales with the number of files in the touched partitions, which is why the <code>global_bloom</code> variant (keys unique across partitions) is slow on large tables.</li>
+    <li><strong>Simple index.</strong> Join incoming keys against the key column of existing files in the touched partitions. The default for Spark writers today; predictable, scan-heavy.</li>
+    <li><strong>Bucket index.</strong> Hash the key to a fixed number of buckets per partition; the bucket is the file group. No lookup at all, at the cost of a fixed bucket count (or consistent hashing in merge-on-read tables to allow resizing).</li>
+    <li><strong>Record-level index.</strong> Stored in Hudi's metadata table, an internal merge-on-read table under <code>.hoodie/metadata</code>: an exact key to file-group map, sharded by hash of the key. Added in 0.14 as a global index and extended in 1.1 with a partitioned variant. The metadata table also centralises the Bloom filters and file-level column statistics so that writers and planners avoid reading footers.</li>
+    <li><strong>Expression and secondary indexes</strong> (1.0). Indexes on derived values and on non-key columns, maintained in the metadata table, for query-side pruning rather than upsert tagging.</li>
+  </ul>
+  <p>The metadata table is Hudi's answer to the planning problem Iceberg solves with the manifest tree: file listings, statistics and indexes kept in one place the writer maintains, so a reader never lists directories. It is itself a Hudi table and is updated in the same commit as the data, which is how it stays consistent.</p>
+</section>
+
+<section id="fit">
+  <h2>Where Hudi fits</h2>
+  <p>Hudi is the format that optimises for a mutable table fed continuously by a keyed stream: database CDC, event streams with corrections, slowly changing inventories. Its indexes make an upsert a lookup rather than a scan, its incremental view gives downstream jobs a change feed without a separate messaging system, and its table services (compaction, clustering, cleaning) are built into the writer so a single streaming job can keep a table healthy on its own. The price is a heavier writer with more to configure, a key you must choose correctly on day one, and an ecosystem of query engines that has been slower to reach parity than Iceberg's. <a href="09-choosing-and-operating-at-griddp.html">Chapter 09</a> weighs these against the others.</p>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>What two requirements did Uber's 2017 design set out to meet, and what single decision does Hudi make that Delta and Iceberg do not?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Upserts with minutes of latency and incremental pulls of changed records. Hudi gives every record a key that permanently maps it to one file group. See <a href="#origin">origin</a> and <a href="#keys">keys</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Define file group and file slice.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>A file group is the storage unit a set of keys maps to, identified by a file id. A file slice is one base Parquet file produced at a commit plus the log files appended since; compaction starts a new slice. See <a href="#keys">keys and file groups</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Name the three read views of a merge-on-read table and what each trades.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Snapshot: freshest, merges logs at read time. Read-optimised: base files only, Parquet speed, as of last compaction. Incremental: only records changed since an instant. See <a href="#cow-mor">table types</a>.</p></div></details>
+    </li>
+    <li>
+      <p>What does the ordering field do when a late NetBox update arrives after a newer NetSuite update for the same serial?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>The record with the higher ordering value (the source update timestamp) wins, so the late, older NetBox record does not overwrite the newer one. See <a href="#keys">keys</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why is the record-level index kept in the metadata table rather than in Parquet footers?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>An exact key to file-group map avoids Bloom false positives and avoids reading a footer per candidate file. The metadata table is updated in the same commit as the data, so it stays consistent. See <a href="#indexes">indexes</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>Hudi's design follows from one choice: a record key that pins each row to a file group. Upserts become index lookups and writes to a known place.</li>
+    <li>The timeline of instants is the transaction log; merge-on-read tables append Avro logs and compact into Parquet bases, giving snapshot, read-optimised and incremental views.</li>
+    <li>The metadata table centralises listings, statistics and indexes so neither writer nor reader lists directories. Choose the key and the table type on day one.</li>
+  </ul>
+  <p>Section C begins with <a href="06-catalogs-and-commits.html">chapter 06</a>: who holds the pointer that makes a commit real, in all three designs.</p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://www.uber.com/blog/hoodie/" target="_blank" rel="noopener"><strong>Hoodie: Uber Engineering's Incremental Processing Framework on Apache Hadoop</strong></a> — Prasanna Rajaperumal and Vinoth Chandar, Uber Engineering, March 2017. The original problem statement, the ten-minute latency target, and the Bloom-filter index in Parquet footers.</li>
+    <li><a href="https://hudi.apache.org/docs/concepts/" target="_blank" rel="noopener"><strong>Concepts</strong></a> — Apache Hudi documentation. Timeline, file layout, table types and query types, with the trade-off table this chapter quotes.</li>
+    <li><a href="https://hudi.apache.org/docs/indexes" target="_blank" rel="noopener"><strong>Indexes</strong></a> — Apache Hudi documentation. Every index type, the metadata table, and which engines default to which.</li>
+    <li><a href="https://hudi.apache.org/docs/timeline" target="_blank" rel="noopener"><strong>Timeline</strong></a> — Apache Hudi documentation. Action types, states, instant naming and the LSM-tree archived timeline.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

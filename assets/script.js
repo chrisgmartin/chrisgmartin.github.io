@@ -49,7 +49,8 @@
         { name: 'Data Engineering for Neoclouds', folder: 'data-engineering-for-neoclouds' },
         { name: 'First Data Hire — DE Interview Prep', folder: 'first-data-hire-de-prep' },
         { name: 'Production Data Pipelines', folder: 'production-data-pipelines' },
-        { name: 'Data Systems Design', folder: 'data-systems-design' }
+        { name: 'Data Systems Design', folder: 'data-systems-design' },
+        { name: 'The Log and Stream Processing', folder: 'the-log-and-stream-processing' }
       ]
     },
     {
@@ -68,7 +69,8 @@
         { name: 'ML Data Architecture', folder: 'ml-data-architecture' },
         { name: 'Building an Operational Ontology', folder: 'building-an-operational-ontology' },
         { name: 'ML Data Architecture — Interview Prep', folder: 'ml-data-architecture-interview-prep' },
-        { name: 'OODA Loops — Case Study Prep', folder: 'ooda-loops-case-study-prep' }
+        { name: 'OODA Loops — Case Study Prep', folder: 'ooda-loops-case-study-prep' },
+        { name: 'Open Table Formats — Internals', folder: 'open-table-formats-internals' }
       ]
     },
     {

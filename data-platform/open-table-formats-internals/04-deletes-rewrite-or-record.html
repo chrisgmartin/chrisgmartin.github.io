@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Deletes: Rewrite or Record — Open Table Formats — Internals</title>
+<!-- HEAD:seo -->
+<meta name="description" content="Copy-on-write against merge-on-read, position and equality deletes, deletion vectors, and what each choice costs the reader.">
+<link rel="canonical" href="https://christopherm.xyz/data-platform/open-table-formats-internals/04-deletes-rewrite-or-record">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Deletes: Rewrite or Record — Open Table Formats — Internals">
+<meta property="og:description" content="Copy-on-write against merge-on-read, position and equality deletes, deletion vectors, and what each choice costs the reader.">
+<meta property="og:url" content="https://christopherm.xyz/data-platform/open-table-formats-internals/04-deletes-rewrite-or-record">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#choice">The choice every format makes</a>
+    <a href="#iceberg-deletes">Iceberg: position deletes, equality deletes, deletion vectors</a>
+    <a href="#delta-deletes">Delta: copy-on-write by default, deletion vectors as a feature</a>
+    <a href="#hudi-deletes">Hudi: the log file is the delete record</a>
+    <a href="#read-cost">What the reader pays</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="03-icebergs-metadata-tree.html">← Previous: Iceberg's Metadata Tree</a>
+    <a href="05-hudi-keys-indexes-timeline.html">Next: Hudi: Keys, Indexes and the Timeline →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section B · Three designs</span>
+  <h1>Deletes: Rewrite or Record</h1>
+  <p class="subtitle">Copy-on-write against merge-on-read, position and equality deletes, deletion vectors, and what each choice costs the reader.</p>
+</header>
+
+<section id="choice">
+  <h2>The choice every format makes</h2>
+  <p>A data file in an object store cannot be edited in place. To delete one row from a file of a million rows there are two options, and every table format offers both under different names.</p>
+  <ul>
+    <li><strong>Copy-on-write.</strong> Read the file, write a new one without the row, commit a metadata change that removes the old file and adds the new one. The writer pays: a one-row delete rewrites a 128 MB file. Readers pay nothing; they read ordinary files.</li>
+    <li><strong>Merge-on-read.</strong> Write a small record saying "row 4,071 of file X is deleted" and commit it alongside the file. The writer pays almost nothing. Every reader of file X must now also read the record and drop the row while scanning, until a maintenance job rewrites the file and retires the record.</li>
+  </ul>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 300" role="img" aria-label="Copy-on-write rewrites the file for one deleted row; merge-on-read writes a delete record beside the untouched file and readers apply it"><defs><marker id="delete-modes-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><text x="180" y="30" text-anchor="middle" font-size="13" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="180" dy="0">Copy-on-write</tspan></text><text x="540" y="30" text-anchor="middle" font-size="13" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="540" dy="0">Merge-on-read</tspan></text><rect x="40" y="60" width="120" height="60" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="100.0" y="80" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="100.0" dy="0">file X</tspan></text><text x="100.0" y="96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="100.0" dy="0">1,000,000 rows</tspan></text><rect x="200" y="60" width="120" height="60" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="260.0" y="80" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="260.0" dy="0">file X′</tspan></text><text x="260.0" y="96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="260.0" dy="0">999,999 rows</tspan></text><line x1="164.0" y1="90.0" x2="195.0" y2="90.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#delete-modes-ah)"/><text x="179.5" y="134" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="179.5" dy="0">rewrite 128 MB</tspan></text><text x="180" y="158" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="180" dy="0">commit: remove X, add X′</tspan></text><text x="180" y="190" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text)"><tspan x="180" dy="0">writer pays once</tspan></text><text x="180" y="208" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="180" dy="0">readers read plain files</tspan></text><rect x="400" y="60" width="120" height="60" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="460.0" y="80" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="460.0" dy="0">file X</tspan></text><text x="460.0" y="96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="460.0" dy="0">1,000,000 rows</tspan></text><rect x="560" y="60" width="120" height="60" rx="5" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.6"/><text x="620.0" y="80" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="620.0" dy="0">delete record</tspan></text><text x="620.0" y="96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="620.0" dy="0">X: row 4,071</tspan></text><rect x="470" y="150" width="140" height="40" rx="5" style="fill:transparent;stroke:var(--border-strong);stroke-width:1.2"/><text x="540.0" y="173.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="540.0" dy="0">every reader</tspan></text><line x1="492.8" y1="122.8" x2="516.5" y2="146.5" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#delete-modes-ah)"/><line x1="587.2" y1="122.8" x2="563.5" y2="146.5" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#delete-modes-ah)"/><text x="540" y="218" text-anchor="middle" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="540" dy="0">commit: add delete record</tspan></text><text x="540" y="242" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="540" dy="0">writer pays little; readers merge until compaction</tspan></text><text x="540" y="264" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="540" dy="0">Iceberg: position / equality deletes, deletion vectors</tspan></text><text x="540" y="280" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="540" dy="0">Delta: deletion vectors · Hudi: log file</tspan></text><line x1="360" y1="20" x2="360" y2="290" style="stroke:var(--border-strong);stroke-width:0.8" stroke-dasharray="3 4"/><text x="180" y="256" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="180" dy="0">Delta default · Iceberg per operation · Hudi COW table</tspan></text></svg><figcaption>Copy-on-write rewrites the whole data file for one changed row and readers see plain files. Merge-on-read writes a small delete record next to the untouched file and every reader applies it until compaction folds it in.</figcaption></figure>
+  <p>The right answer depends on the ratio of writes to reads and on how many rows each write touches. GridDP's <code>servers</code> table receives a few hundred single-row upserts an hour and is read by dashboards every few seconds: copy-on-write would rewrite the same files all day, so merge-on-read with a nightly compaction is right. The compliance job on <code>usage_events</code> deletes one customer's rows, scattered one or two per file across thousands of files: merge-on-read writes thousands of tiny delete records that every query then has to apply, so copy-on-write, run once in a quiet window, is right. The telemetry table never deletes.</p>
+</section>
+
+<section id="iceberg-deletes">
+  <h2>Iceberg: position deletes, equality deletes, deletion vectors</h2>
+  <p>Format version 2 introduced delete files, tracked in their own manifests and applied at read time. There are two kinds, and they answer different questions.</p>
+  <p>A <strong>position delete</strong> says "in file X, row number N is deleted". The writer must know which file and which position, which means it read the row first. That is what a MERGE or a DELETE with a predicate does: scan, find matches, record positions. A reader opening file X reads the position deletes that target it, and skips those row numbers. Cheap to apply, because it is a sorted list of integers matched against the row counter during the scan.</p>
+  <p>An <strong>equality delete</strong> says "any row where <code>server_id = 'GD-7F21'</code> is deleted", with the values of one or more columns. The writer does not need to have read anything; it writes the key and moves on. That is what a streaming CDC writer wants: it receives "row 7F21 updated" and can emit an equality delete for the old version plus an insert of the new one without finding the old row first. The cost moves to the reader, which must evaluate every equality delete that could apply against every row of every data file it scans, and in effect performs an anti-join at read time. Tables fed by Flink CDC jobs accumulate equality deletes fast and slow down proportionally until compaction converts them to rewritten files.</p>
+  <p>Sequence numbers, from <a href="03-icebergs-metadata-tree.html">chapter 03</a>, decide which deletes apply to which files. An equality delete applies to data files with a strictly lower sequence number: it deletes rows that existed before it was written, and a row with the same key inserted in the same commit survives, which is exactly what an upsert needs. A position delete applies to files with a lower or equal sequence number, because a position refers to a specific file that must already exist.</p>
+  <p>Version 3 replaces position delete files with <strong>deletion vectors</strong>: one bitmap per data file, stored as a blob in a Puffin file, with the manifest recording the offset and length. The spec allows at most one deletion vector per data file per snapshot, so a writer that deletes more rows from a file must merge its bitmap with the existing one and replace it. Readers load one bitmap per file instead of scanning possibly many position delete files for matching paths, and the bitmap, a Roaring bitmap, is compact and fast to test. Version 3 forbids writing new position delete files; existing ones must be migrated into vectors the next time a file's deletes change. The version 4 draft goes further and forbids new equality deletes, a strong hint about which of the two approaches the community found sustainable.</p>
+</section>
+
+<section id="delta-deletes">
+  <h2>Delta: copy-on-write by default, deletion vectors as a feature</h2>
+  <p>Classic Delta is copy-on-write. A DELETE or MERGE reads the files that contain matching rows, writes replacements, and commits <code>remove</code> actions for the old files and <code>add</code> actions for the new. Because the statistics in each <code>add</code> include per-column bounds, the first step of a MERGE is to prune to the files that could match, so a well-clustered table rewrites a few files rather than all of them.</p>
+  <p>The <code>deletionVectors</code> table feature adds merge-on-read. An <code>add</code> action may carry a deletion vector descriptor: where the bitmap is stored (in a separate <code>deletion_vector-&lt;uuid&gt;.bin</code> file, or inline in the log as base85 text for small vectors), its offset and size, and its cardinality. The data file is untouched; the descriptor marks rows as soft-deleted and readers must skip them. The protocol requires that a file with a vector report a correct row count in its statistics so planners estimate correctly. A later rewrite, either OPTIMIZE or a MERGE that touches the file again, materialises the deletion and drops the vector.</p>
+  <p>Delta has no equivalent of equality deletes. A Delta MERGE always finds its target rows first, which is why Delta streaming upserts are implemented as micro-batch MERGEs that scan the target, while an Iceberg Flink job can write equality deletes blind. The Delta approach has steadier read performance and a higher per-batch write cost; the Iceberg approach has lower write latency and read performance that decays between compactions.</p>
+</section>
+
+<section id="hudi-deletes">
+  <h2>Hudi: the log file is the delete record</h2>
+  <p>Hudi, taken apart in <a href="05-hudi-keys-indexes-timeline.html">chapter 05</a>, treats deletes as a kind of update. In a copy-on-write table the file group's base file is rewritten without the row. In a merge-on-read table the delete is appended to the file group's log file as a delete block keyed by record key, and the snapshot reader merges base and log, dropping keys that appear in a delete block. Because every Hudi record has a key and every key maps to one file group, Hudi always knows which file a delete touches without scanning: the index does the position-finding that Iceberg's position deletes require the writer to do.</p>
+</section>
+
+<section id="read-cost">
+  <h2>What the reader pays</h2>
+  <p>The cost of merge-on-read is paid per query and compounds. Suppose <code>servers</code> is updated 300 times an hour as merge-on-read and compacted nightly. By evening a snapshot read of a 600-row table applies about 7,000 delete records and 7,000 inserts across a handful of base files. On a table this small the overhead is milliseconds and no one notices. Run the same arithmetic on <code>usage_events</code> with a CDC writer emitting 50 updates a second as equality deletes: by the time nightly compaction runs there are over four million equality deletes, each a predicate to evaluate against every row in the partitions they target, and the dashboards that were fast at 09:00 are timing out at 17:00. The fix is more frequent compaction, converting equality deletes to position deletes or vectors as a lighter intermediate step (Iceberg's maintenance procedures include exactly this conversion), or a writer that does the lookup and emits position deletes in the first place.</p>
+  <p>The interview-grade statement of all this: merge-on-read moves cost from the writer to the reader and the maintenance job. If reads vastly outnumber writes, or the readers are latency-sensitive, pay on write. If writes are frequent and small and compaction can keep up, pay on read. Measure the delete-file count per snapshot; when it climbs, compaction has fallen behind.</p>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>State the two ways to change a row in an immutable file and who pays for each.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Copy-on-write rewrites the file: the writer pays once, readers pay nothing. Merge-on-read records the change beside the file: the writer pays little, every reader pays until compaction. See <a href="#choice">the choice</a>.</p></div></details>
+    </li>
+    <li>
+      <p>What is the difference between an Iceberg position delete and an equality delete, and which does a blind CDC writer prefer?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>A position delete names a file and row number, so the writer must have found the row. An equality delete names column values, so the writer can emit it without reading, which a streaming CDC writer prefers. The reader then does the matching. See <a href="#iceberg-deletes">Iceberg deletes</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why does an equality delete apply only to files with a strictly lower sequence number?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>So that an upsert committed as delete-plus-insert in one snapshot does not delete its own insert. Rows added in the same commit have an equal sequence number and survive. See <a href="#iceberg-deletes">Iceberg deletes</a>.</p></div></details>
+    </li>
+    <li>
+      <p>How does a Delta deletion vector differ from a classic Delta DELETE, and what eventually removes the vector?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>A classic DELETE rewrites the file. A deletion vector leaves the file and attaches a bitmap of soft-deleted rows to its <code>add</code> action. A later OPTIMIZE or MERGE rewrites the file and drops the vector. See <a href="#delta-deletes">Delta deletes</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Dashboards on a CDC-fed Iceberg table are fast in the morning and slow by evening. What is the likely cause and the first metric to check?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Equality deletes accumulating between compactions, each evaluated against every scanned row. Check the delete-file count per snapshot; if it climbs through the day, compaction is not keeping up. See <a href="#read-cost">what the reader pays</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>Every row-level change is copy-on-write or merge-on-read. The first charges the writer once, the second charges every reader until compaction.</li>
+    <li>Iceberg has position deletes (writer finds the row), equality deletes (reader finds the row) and, from version 3, one deletion vector per file. Delta has copy-on-write plus deletion vectors and no equality deletes. Hudi's key-to-file-group index does the finding.</li>
+    <li>Watch delete records per snapshot. When the count climbs, the reader is paying for compaction that has not run.</li>
+  </ul>
+  <p><a href="05-hudi-keys-indexes-timeline.html">Chapter 05</a> takes the third design, built around a record key from the first commit.</p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://iceberg.apache.org/spec/#row-level-deletes" target="_blank" rel="noopener"><strong>Iceberg Table Spec: Row-level Deletes and Delete Formats</strong></a> — Apache Iceberg. Position and equality delete file schemas, the sequence-number rules, and the version 3 deletion vector requirements.</li>
+    <li><a href="https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vectors" target="_blank" rel="noopener"><strong>Delta Protocol: Deletion Vectors</strong></a> — delta.io. The descriptor fields, storage types, and reader and writer requirements.</li>
+    <li><a href="https://iceberg.apache.org/puffin-spec/" target="_blank" rel="noopener"><strong>Puffin Spec</strong></a> — Apache Iceberg. The file format that carries deletion vector blobs and table statistics.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

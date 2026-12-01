@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Catalogs and Commits — Open Table Formats — Internals</title>
+<!-- HEAD:seo -->
+<meta name="description" content="Who holds the pointer, how check-and-put makes a commit atomic, which concurrent writes conflict, and why there is still no cross-table transaction.">
+<link rel="canonical" href="https://christopherm.xyz/data-platform/open-table-formats-internals/06-catalogs-and-commits">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Catalogs and Commits — Open Table Formats — Internals">
+<meta property="og:description" content="Who holds the pointer, how check-and-put makes a commit atomic, which concurrent writes conflict, and why there is still no cross-table transaction.">
+<meta property="og:url" content="https://christopherm.xyz/data-platform/open-table-formats-internals/06-catalogs-and-commits">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#pointer">Who holds the pointer</a>
+    <a href="#catalogs">What a catalog is for</a>
+    <a href="#conflicts">Which concurrent writes conflict</a>
+    <a href="#no-cross-table">What you still do not get</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="05-hudi-keys-indexes-timeline.html">← Previous: Hudi: Keys, Indexes and the Timeline</a>
+    <a href="07-keeping-a-table-healthy.html">Next: Keeping a Table Healthy →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section C · Operating a table</span>
+  <h1>Catalogs and Commits</h1>
+  <p class="subtitle">Who holds the pointer, how check-and-put makes a commit atomic, which concurrent writes conflict, and why there is still no cross-table transaction.</p>
+</header>
+
+<section id="pointer">
+  <h2>Who holds the pointer</h2>
+  <p>Every table format reduces a commit to one atomic change that makes new metadata current. The place where that change happens is the table's true owner, and it is worth naming it for each design.</p>
+  <table>
+    <thead><tr><th>Format</th><th>The atomic step</th><th>Who provides atomicity</th></tr></thead>
+    <tbody>
+      <tr><td>Delta (classic)</td><td>Create <code>_delta_log/&lt;next version&gt;.json</code> if absent</td><td>The file system or object store: HDFS, ADLS, S3 with conditional writes, or an external lock such as the DynamoDB log store</td></tr>
+      <tr><td>Delta (catalog-managed)</td><td>Catalog ratifies a staged commit</td><td>The catalog's database</td></tr>
+      <tr><td>Iceberg</td><td>Check-and-put on the catalog's metadata-file pointer</td><td>The catalog: Hive metastore, Glue, a REST catalog, a JDBC database, Nessie</td></tr>
+      <tr><td>Hudi</td><td>Complete an instant on the timeline</td><td>The file system for a single writer; a lock provider (ZooKeeper, DynamoDB, Hive metastore) for several</td></tr>
+    </tbody>
+  </table>
+  <p>The practical reading: a Delta or Hudi table on object storage with more than one writer needs you to name the lock, and if nobody can, there is no concurrency control, only luck. An Iceberg table needs you to name the catalog, and the catalog is a service someone must run. Neither is free; they fail in different ways. A lost lock lets two writers both succeed and one overwrite the other. A down catalog stops every writer and, for engines that resolve the table through it, every reader.</p>
+</section>
+
+<section id="catalogs">
+  <h2>What a catalog is for</h2>
+  <p>The word catalog does two jobs. The first is the pointer: a mapping from table name to current metadata location with an atomic swap. The second is the namespace: databases, tables, views, access control, and discovery, which is what Hive's metastore always did. Iceberg separated the two by defining a catalog as an interface with a handful of operations (load table, commit table, list, create, drop, rename) and letting anything that can do an atomic compare-and-swap implement it.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 260" role="img" aria-label="A catalog holding the current metadata path per table; two writers race to swap it, one succeeds and the other retries from the new version"><defs><marker id="catalog-swap-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="260" y="20" width="200" height="60" rx="5" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.6"/><text x="360.0" y="40" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="360.0" dy="0">catalog</tspan></text><text x="360.0" y="56" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="360.0" dy="0">gpu_telemetry → v12.metadata.json</tspan></text><rect x="40" y="130" width="180" height="60" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="130.0" y="150" text-anchor="middle" font-size="11.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="130.0" dy="0">writer A</tspan></text><text x="130.0" y="166" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="130.0" dy="0">wrote v13-a.metadata.json</tspan></text><rect x="500" y="130" width="180" height="60" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="590.0" y="150" text-anchor="middle" font-size="11.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="590.0" dy="0">writer B</tspan></text><text x="590.0" y="166" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="590.0" dy="0">wrote v13-b.metadata.json</tspan></text><path d="M 130 130 C 130 100, 200 90, 262 70" style="fill:none;stroke:var(--secondary);stroke-width:1.5" marker-end="url(#catalog-swap-ah)"/><text x="118" y="108" text-anchor="end" font-size="10.5" style="font-family:var(--sans);fill:var(--secondary);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="118" dy="0">swap v12→v13-a ✓</tspan></text><path d="M 590 130 C 590 100, 520 90, 458 70" style="fill:none;stroke:var(--accent);stroke-width:1.5" stroke-dasharray="4 3" marker-end="url(#catalog-swap-ah)"/><text x="700" y="100" text-anchor="end" font-size="10.5" style="font-family:var(--sans);fill:var(--accent);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="700" dy="0">swap v12→v13-b ✗ (not v12)</tspan></text><text x="690" y="220" text-anchor="end" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="690" dy="0">B: load v13-a, re-validate, write v14-b,</tspan></text><text x="690" y="236" text-anchor="end" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="690" dy="0">swap v13-a→v14-b</tspan></text><text x="130" y="220" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="130" dy="0">A&#x27;s data and metadata files were</tspan></text><text x="130" y="236" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="130" dy="0">written before the swap, invisible until it</tspan></text><text x="360" y="118" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">check-and-put: succeed only if the pointer still says v12</tspan></text></svg><figcaption>A catalog entry per table holding the current metadata path. Two writers each write a new metadata file; the catalog accepts the first swap from v12 to its v13 and rejects the second, which retries from v13.</figcaption></figure>
+  <p>The implementations differ in what they cost to run and in what they can do beyond the swap.</p>
+  <ul>
+    <li><strong>Hive metastore.</strong> The incumbent. Works for Iceberg because its alter-table operation can be made atomic with a lock. Operationally heavy and a frequent bottleneck.</li>
+    <li><strong>AWS Glue.</strong> Managed, cheap, regional. Iceberg commits through it use an optimistic version check. The catalog of least resistance on AWS and the one most GridDP-sized teams start with.</li>
+    <li><strong>REST catalog.</strong> Iceberg published an OpenAPI specification for the catalog interface so that engines speak one protocol and the server behind it can be anything. Apache Polaris, Lakekeeper, Nessie and the catalog services inside Databricks (Unity), Snowflake (Open Catalog) and others implement it. Because the server sees every commit and every table load, it can also hand out short-lived storage credentials, enforce table-level access, and in some implementations perform the commit's conflict check server-side so clients need no storage write access to metadata at all.</li>
+    <li><strong>JDBC and Nessie.</strong> A relational table as the pointer store, or a Git-like service with branches and tags over the whole catalog so that a set of tables can be changed on a branch and merged atomically. Nessie is the one catalog that gives cross-table atomicity today.</li>
+  </ul>
+  <p>Delta's catalog-managed tables and Hudi's lock providers are both moving toward the same place: the commit decision lives in a service with a database, not in the file system. In a design conversation, the sentence to say is that the catalog is now part of the table format's correctness, so it needs the availability and backups of any other production database.</p>
+</section>
+
+<section id="conflicts">
+  <h2>Which concurrent writes conflict</h2>
+  <p>Both Delta and Iceberg use optimistic concurrency: writers do not lock, they commit and re-validate on failure. The rules were set out in <a href="02-the-delta-transaction-log.html">chapter 02</a> and <a href="03-icebergs-metadata-tree.html">chapter 03</a>; put side by side they are the same four cases.</p>
+  <table>
+    <thead><tr><th>Loser's operation</th><th>Winner changed</th><th>Outcome</th></tr></thead>
+    <tbody>
+      <tr><td>Append</td><td>Anything except schema or partitioning</td><td>Retry succeeds. Appends read nothing, so nothing they read can have changed.</td></tr>
+      <tr><td>Compaction or overwrite of files F</td><td>Files outside F</td><td>Retry succeeds.</td></tr>
+      <tr><td>Compaction or overwrite of files F</td><td>Any file in F (removed, rewritten, rows deleted)</td><td>Fail. The loser's output was computed from files that are no longer current.</td></tr>
+      <tr><td>Row-level delete or update on files F</td><td>Any file in F</td><td>Fail, same reason. In merge-on-read designs with deletion vectors the check is per file, so a delete and an update to different files in the same partition both succeed.</td></tr>
+      <tr><td>Anything</td><td>Schema, partition spec or protocol</td><td>Fail. The loser's actions were built against a different table definition.</td></tr>
+    </tbody>
+  </table>
+  <p>Hudi's multi-writer mode behaves similarly: concurrent writers that touch disjoint file groups both succeed, and ones that touch the same file group have the later commit rolled back, with the newer non-blocking mode resolving some overlaps at compaction time using the ordering field rather than failing the writer.</p>
+  <p>The useful engineering consequence is that conflict rate is a function of file granularity. Two jobs that touch the same partition conflict if the partition is one file and do not if it is fifty files and they touch different ones. On GridDP's <code>usage_events</code>, the compliance delete and the CDC writer stopped colliding when the table was clustered by customer, because a customer's rows then live in a few files and the CDC updates for other customers never touch them.</p>
+</section>
+
+<section id="no-cross-table">
+  <h2>What you still do not get</h2>
+  <p>A commit is atomic for one table. There is no standard transaction across tables in Delta, Iceberg or Hudi: a job that writes <code>usage_events</code> and then <code>daily_revenue</code> can fail between the two, and readers can see the first without the second. The workarounds are all patterns, not features: write a batch id into both tables and have readers filter to batches present in both; publish through a view that is swapped once both are written; use Nessie branches and merge the branch; or model the two as one table. The Iceberg REST specification has a multi-table commit endpoint, and some servers implement it, but engines mostly do not use it yet. If a design conversation turns to "atomically update the fact table and its aggregate", the honest answer is that the table format does not do it and here is which pattern you would use.</p>
+  <p>The second thing you do not get is isolation above snapshot. A reader sees a consistent snapshot of one table at one instant. A long query that joins two tables reads each at its own current snapshot, which may be a minute apart. For a reporting pipeline that is fine; for a reconciliation between <code>servers</code> and <code>incidents</code> that must agree to the row, pin both reads to snapshots taken at the same wall-clock time, which every format's time-travel syntax allows.</p>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>For each of the three formats, name the atomic step of a commit and who provides its atomicity.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Delta: create the next log file if absent, provided by the store or an external lock (or, catalog-managed, by a catalog). Iceberg: check-and-put on the catalog pointer, provided by the catalog. Hudi: complete a timeline instant, with a lock provider for multiple writers. See <a href="#pointer">who holds the pointer</a>.</p></div></details>
+    </li>
+    <li>
+      <p>What two jobs does the word catalog cover, and which one did Iceberg reduce to an interface?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>The pointer (name to current metadata with atomic swap) and the namespace (databases, access control, discovery). Iceberg defined the pointer job as a small interface anything with compare-and-swap can implement. See <a href="#catalogs">catalogs</a>.</p></div></details>
+    </li>
+    <li>
+      <p>A compaction job and a compliance delete run at the same time on the same partition. When do they conflict and when do they not?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>They conflict if the delete touched any file the compaction is rewriting; the loser fails. They do not conflict if the files are disjoint, which is why clustering by customer reduced collisions. See <a href="#conflicts">conflicts</a>.</p></div></details>
+    </li>
+    <li>
+      <p>You must update a fact table and its aggregate so readers never see one without the other. What does the table format offer, and what do you do instead?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Nothing standard: commits are per table. Use a batch id filtered by readers, a view swapped after both writes, Nessie branches, or model the pair as one table. See <a href="#no-cross-table">what you do not get</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>The owner of a table is whatever performs its one atomic step: a store with conditional put, a lock, or a catalog with a database. Name it, and give it production availability.</li>
+    <li>Optimistic concurrency has four cases in every format. Appends always succeed; anything that read a file loses to anything that changed that file. Finer file granularity means fewer conflicts.</li>
+    <li>No format gives cross-table transactions or above-snapshot isolation. Know the patterns that stand in for them.</li>
+  </ul>
+  <p><a href="07-keeping-a-table-healthy.html">Chapter 07</a> covers the maintenance that keeps the metadata small and the statistics sharp.</p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://iceberg.apache.org/spec/#metastore-tables" target="_blank" rel="noopener"><strong>Iceberg Table Spec: Metastore Tables and Commit Conflict Resolution</strong></a> — Apache Iceberg. The check-and-put commit and the per-operation validation rules.</li>
+    <li><a href="https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml" target="_blank" rel="noopener"><strong>Iceberg REST Catalog OpenAPI specification</strong></a> — Apache Iceberg. The protocol Polaris, Lakekeeper, Unity and others implement, including the commit and multi-table commit endpoints.</li>
+    <li><a href="https://docs.delta.io/latest/concurrency-control.html" target="_blank" rel="noopener"><strong>Concurrency Control</strong></a> — Delta Lake documentation. Isolation levels and the conflict matrix.</li>
+    <li><a href="https://hudi.apache.org/docs/concurrency_control" target="_blank" rel="noopener"><strong>Concurrency Control</strong></a> — Apache Hudi documentation. Single writer with table services, optimistic multi-writer with lock providers, and the non-blocking mode.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

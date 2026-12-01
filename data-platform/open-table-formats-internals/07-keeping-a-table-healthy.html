@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Keeping a Table Healthy — Open Table Formats — Internals</title>
+<!-- HEAD:seo -->
+<meta name="description" content="Small files, compaction, clustering, snapshot expiry and orphan cleanup: the maintenance a table needs and what it costs at GridDP&#x27;s scale.">
+<link rel="canonical" href="https://christopherm.xyz/data-platform/open-table-formats-internals/07-keeping-a-table-healthy">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Keeping a Table Healthy — Open Table Formats — Internals">
+<meta property="og:description" content="Small files, compaction, clustering, snapshot expiry and orphan cleanup: the maintenance a table needs and what it costs at GridDP&#x27;s scale.">
+<meta property="og:url" content="https://christopherm.xyz/data-platform/open-table-formats-internals/07-keeping-a-table-healthy">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#decay">How a table decays</a>
+    <a href="#compaction">Compaction</a>
+    <a href="#expiry">Expiring snapshots and deleting orphans</a>
+    <a href="#metadata-maintenance">Metadata maintenance</a>
+    <a href="#schedule">A maintenance schedule for GridDP</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="06-catalogs-and-commits.html">← Previous: Catalogs and Commits</a>
+    <a href="08-streaming-into-tables.html">Next: Streaming Into Tables →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section C · Operating a table</span>
+  <h1>Keeping a Table Healthy</h1>
+  <p class="subtitle">Small files, compaction, clustering, snapshot expiry and orphan cleanup: the maintenance a table needs and what it costs at GridDP's scale.</p>
+</header>
+
+<section id="decay">
+  <h2>How a table decays</h2>
+  <p>Nothing in a table format's write path makes a table slower over time. Everything in its write path leaves behind something that does, if nothing removes it. Four things accumulate.</p>
+  <ul>
+    <li><strong>Small files.</strong> Every commit writes at least one file per partition it touches. A streaming writer committing every minute into hourly partitions writes 60 files an hour per partition at best, and far more when the data is also spread across partition values. Each file costs a metadata entry to plan and a request to open.</li>
+    <li><strong>Metadata.</strong> Delta's log grows a JSON file per commit and a checkpoint every ten. Iceberg's manifests multiply with commits, and a manifest list that references 2,000 manifests is itself slow to read. Hudi's timeline and metadata table grow with instants.</li>
+    <li><strong>Old snapshots and their files.</strong> Every file ever removed stays until the snapshot that last referenced it is expired and the file is physically deleted. A table rewritten by compaction daily holds, at any moment, every version within the retention window: several times its live size.</li>
+    <li><strong>Delete records.</strong> From <a href="04-deletes-rewrite-or-record.html">chapter 04</a>: position and equality deletes, deletion vectors, Hudi log files, all read on every query until compacted away.</li>
+  </ul>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 300" role="img" aria-label="Planning cost over a week for a streaming-fed table with and without hourly compaction and daily snapshot expiry"><defs><marker id="decay-curve-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><line x1="70" y1="240" x2="630" y2="240" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#decay-curve-ah)"/><line x1="70" y1="240" x2="70" y2="50" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#decay-curve-ah)"/><text x="350.0" y="276" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="350.0" dy="0">days of one-minute commits</tspan></text><text x="30" y="145.0" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="30" dy="0">files to</tspan><tspan x="30" dy="13.12">plan</tspan></text><line x1="70" y1="240" x2="70" y2="246" style="stroke:var(--text-muted);stroke-width:1.2"/><text x="70" y="260" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="70" dy="0">0</tspan></text><line x1="150" y1="240" x2="150" y2="246" style="stroke:var(--text-muted);stroke-width:1.2"/><text x="150" y="260" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="150" dy="0">1</tspan></text><line x1="230" y1="240" x2="230" y2="246" style="stroke:var(--text-muted);stroke-width:1.2"/><text x="230" y="260" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="230" dy="0">2</tspan></text><line x1="310" y1="240" x2="310" y2="246" style="stroke:var(--text-muted);stroke-width:1.2"/><text x="310" y="260" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="310" dy="0">3</tspan></text><line x1="390" y1="240" x2="390" y2="246" style="stroke:var(--text-muted);stroke-width:1.2"/><text x="390" y="260" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="390" dy="0">4</tspan></text><line x1="470" y1="240" x2="470" y2="246" style="stroke:var(--text-muted);stroke-width:1.2"/><text x="470" y="260" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="470" dy="0">5</tspan></text><line x1="550" y1="240" x2="550" y2="246" style="stroke:var(--text-muted);stroke-width:1.2"/><text x="550" y="260" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="550" dy="0">6</tspan></text><line x1="630" y1="240" x2="630" y2="246" style="stroke:var(--text-muted);stroke-width:1.2"/><text x="630" y="260" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="630" dy="0">7</tspan></text><path d="M 70 240 L 630 60" style="fill:none;stroke:var(--accent);stroke-width:1.8"/><text x="540" y="60" text-anchor="end" font-size="10.5" style="font-family:var(--sans);fill:var(--accent);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="540" dy="0">no maintenance: ~2,000 files/day, forever</tspan></text><path d="M 70 230 L 79 216 L 80 230 L 89 216 L 90 230 L 99 216 L 100 230 L 109 216 L 110 230 L 119 216 L 120 230 L 129 216 L 130 230 L 139 216 L 140 230 L 149 216 L 150 230 L 150 230 L 159 216 L 160 230 L 169 216 L 170 230 L 179 216 L 180 230 L 189 216 L 190 230 L 199 216 L 200 230 L 209 216 L 210 230 L 219 216 L 220 230 L 229 216 L 230 230 L 230 230 L 239 216 L 240 230 L 249 216 L 250 230 L 259 216 L 260 230 L 269 216 L 270 230 L 279 216 L 280 230 L 289 216 L 290 230 L 299 216 L 300 230 L 309 216 L 310 230 L 310 230 L 319 216 L 320 230 L 329 216 L 330 230 L 339 216 L 340 230 L 349 216 L 350 230 L 359 216 L 360 230 L 369 216 L 370 230 L 379 216 L 380 230 L 389 216 L 390 230 L 390 230 L 399 216 L 400 230 L 409 216 L 410 230 L 419 216 L 420 230 L 429 216 L 430 230 L 439 216 L 440 230 L 449 216 L 450 230 L 459 216 L 460 230 L 469 216 L 470 230 L 470 230 L 479 216 L 480 230 L 489 216 L 490 230 L 499 216 L 500 230 L 509 216 L 510 230 L 519 216 L 520 230 L 529 216 L 530 230 L 539 216 L 540 230 L 549 216 L 550 230 L 550 230 L 559 216 L 560 230 L 569 216 L 570 230 L 579 216 L 580 230 L 589 216 L 590 230 L 599 216 L 600 230 L 609 216 L 610 230 L 619 216 L 620 230 L 629 216 L 630 230" style="fill:none;stroke:var(--secondary);stroke-width:1.5"/><text x="370" y="194" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--secondary);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="370" dy="0">hourly compaction + daily expiry: ~100 files/day live</tspan></text><text x="360" y="290" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="360" dy="0">GridDP gpu_telemetry fixture: 480 rows/s, hourly partitions, one writer committing every minute</tspan></text></svg><figcaption>Planning time for a streaming-fed table over a week with no maintenance against the same table with hourly compaction and daily snapshot expiry. Without maintenance the file count, and with it the planning cost, grows without bound.</figcaption></figure>
+  <p>GridDP's <code>gpu_telemetry</code> writer makes the arithmetic concrete: one commit a minute, 24 hourly partitions a day, each commit touching the current hour and occasionally the previous one, is about 1,500 to 2,000 new files a day of roughly 1 MB each. After a month with no compaction the table has 50,000 files describing 60 GB of data, and a one-day query plans against 2,000 file descriptors to read 2 GB. After six months, 300,000 files. The query engine spends longer deciding what to read than reading it.</p>
+</section>
+
+<section id="compaction">
+  <h2>Compaction</h2>
+  <p>Compaction rewrites many small files into fewer large ones and commits the swap. The target size is a property, typically 128 MB to 1 GB, chosen so that a file is one or a few Parquet row groups and a scan task has enough work to amortise its open. The operation reads the small files for a partition, writes them out again, and commits a replace: remove the inputs, add the outputs. Nothing about the rows changes. In Iceberg this is the <code>rewrite_data_files</code> procedure; in Delta it is <code>OPTIMIZE</code>; in Hudi it is clustering for copy-on-write tables and compaction plus clustering for merge-on-read.</p>
+  <p>Three variants matter.</p>
+  <ul>
+    <li><strong>Bin-packing.</strong> Group files until the target size, write them out. Cheapest. Fixes file count only.</li>
+    <li><strong>Sort.</strong> Sort the rows in each partition by chosen columns while rewriting. Now each output file covers a narrow range of those columns, and the per-file min and max statistics prune hard. Sorting <code>gpu_telemetry</code> by serial within each hour turns a point query from "open every file in the hour" into "open one or two".</li>
+    <li><strong>Multi-dimensional clustering.</strong> Z-order or Hilbert curves (Iceberg's zorder strategy, Delta's <code>ZORDER BY</code>) interleave several columns so that files are narrow in all of them at once, at the cost of being less narrow in any one. Delta's liquid clustering and Hudi's clustering service do the same incrementally, without the full rewrite each time.</li>
+  </ul>
+  <p>Compaction conflicts with anything that changes its input files while it runs, which was the point of <a href="06-catalogs-and-commits.html">chapter 06</a>. Schedule it against partitions that are no longer being written: for <code>gpu_telemetry</code>, compact hour H once the writer has moved to hour H+1, and recompact a whole day once with sorting after midnight.</p>
+</section>
+
+<section id="expiry">
+  <h2>Expiring snapshots and deleting orphans</h2>
+  <p>Compaction makes a table's current version small; it makes storage larger, because the inputs it removed are still referenced by older snapshots. Snapshot expiry removes snapshots older than a retention (Iceberg's <code>expire_snapshots</code>, Delta's log retention plus <code>VACUUM</code>, Hudi's cleaner) and then deletes the data files no remaining snapshot references. Retention is a trade between storage and the two things old snapshots give you: time travel and safety for long-running readers. Seven days is a common default and a sensible one; a table that is compacted daily holds roughly eight copies of itself at that setting.</p>
+  <p>Orphan files are the other leak: files written by a job that failed before committing, which no snapshot ever referenced and no expiry will ever find. Every format has a procedure that lists the table's storage, subtracts every file any retained snapshot references, and deletes the rest (Iceberg's <code>remove_orphan_files</code>, Delta's <code>VACUUM</code> covers it, Hudi's marker-based cleanup). It is the one maintenance operation that can destroy data if run carelessly, because a file being written by an in-flight job looks exactly like an orphan. Run it with an age threshold of at least a day and never against a prefix shared by two tables.</p>
+</section>
+
+<section id="metadata-maintenance">
+  <h2>Metadata maintenance</h2>
+  <p>Iceberg's <code>rewrite_manifests</code> regroups manifests so that each covers a compact partition range, which is what makes the manifest-list pruning of <a href="03-icebergs-metadata-tree.html">chapter 03</a> work after many commits have left manifests scattered. Delta's log needs no manual care beyond letting checkpoints and log retention run; the thing to monitor is that checkpoints are being written at all. Hudi's metadata table is maintained by the writer, and its archived timeline moves old instants out of the active directory automatically. For all three, column statistics are only as good as the last write that produced them; files written by a client that skips statistics (some older connectors did) prune nothing until rewritten.</p>
+</section>
+
+<section id="schedule">
+  <h2>A maintenance schedule for GridDP</h2>
+  <table>
+    <thead><tr><th>Table</th><th>Compaction</th><th>Sort or cluster</th><th>Snapshot expiry</th><th>Orphans</th></tr></thead>
+    <tbody>
+      <tr><td><code>gpu_telemetry</code></td><td>Hourly, previous hour only, bin-pack to 256 MB</td><td>Daily at 01:00 for the previous day, sort by serial then time</td><td>Daily, keep 7 days</td><td>Weekly, files older than 3 days</td></tr>
+      <tr><td><code>servers</code></td><td>Nightly (merge-on-read compaction; Hudi every 20 delta commits)</td><td>Not needed at 600 rows</td><td>Daily, keep 30 days for audit history</td><td>Weekly</td></tr>
+      <tr><td><code>usage_events</code></td><td>Hourly compaction of delete records; daily bin-pack</td><td>Daily, cluster by customer then event time</td><td>Daily, keep 7 days</td><td>Weekly</td></tr>
+    </tbody>
+  </table>
+  <p>The cost is real and should be stated: compaction rewrites every byte at least once, sorting rewrites it again, and the compute for <code>gpu_telemetry</code> is comparable to the ingestion job itself. The alternative is a table that gets slower every day for every reader, and the comparison that matters is maintenance compute against the sum of all query compute wasted on planning. For a table with more than a handful of daily readers the maintenance wins by an order of magnitude.</p>
+  <p>Finally, measure. The numbers to put on a dashboard per table: file count and average file size per partition, delete records per snapshot, snapshot count, total storage against live storage, and planning time for a reference query. Each has a direction it should not trend in, and each maps to one maintenance operation that has fallen behind.</p>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>Name the four things that accumulate in a table under writes and the maintenance operation that removes each.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Small files (compaction), metadata (checkpoints, manifest rewrites, log retention), old snapshots and their files (snapshot expiry), delete records (compaction or conversion to vectors). See <a href="#decay">how a table decays</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why does sorting during compaction speed up point queries when bin-packing alone does not?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Sorting makes each file's min and max for the sort column narrow, so file-level statistics prune most files. Bin-packing reduces the count but leaves every file covering the whole value range. See <a href="#compaction">compaction</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why does compaction increase storage, and what brings it back down?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>The small inputs stay referenced by older snapshots. Snapshot expiry removes those snapshots and deletes the files no snapshot references. See <a href="#expiry">expiry</a>.</p></div></details>
+    </li>
+    <li>
+      <p>What makes orphan-file removal dangerous, and what two precautions does the chapter give?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>A file an in-flight job is writing looks like an orphan. Use an age threshold of at least a day, and never run it against a prefix shared by two tables. See <a href="#expiry">orphans</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Which five numbers would you put on a per-table health dashboard?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>File count and average size per partition, delete records per snapshot, snapshot count, total against live storage, and planning time for a reference query. See <a href="#schedule">the schedule</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>Writes leave behind small files, metadata, old snapshots and delete records. None of them is removed by the write path.</li>
+    <li>Compaction fixes file count; sorting or clustering during compaction fixes statistics; snapshot expiry fixes storage; orphan removal fixes leaks. Schedule them against partitions no longer being written.</li>
+    <li>Maintenance compute is comparable to ingestion compute and is cheaper than the planning time it saves across every reader.</li>
+  </ul>
+  <p><a href="08-streaming-into-tables.html">Chapter 08</a> looks at the writer that creates most of this work: a stream committing many times an hour.</p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://iceberg.apache.org/docs/latest/maintenance/" target="_blank" rel="noopener"><strong>Maintenance</strong></a> — Apache Iceberg documentation. Expire snapshots, remove orphan files, compact data files, rewrite manifests, with the procedures and their options.</li>
+    <li><a href="https://docs.delta.io/latest/optimizations-oss.html" target="_blank" rel="noopener"><strong>Optimizations</strong></a> — Delta Lake documentation. OPTIMIZE, Z-ordering and data skipping.</li>
+    <li><a href="https://hudi.apache.org/docs/compaction" target="_blank" rel="noopener"><strong>Compaction</strong></a> and <a href="https://hudi.apache.org/docs/clustering" target="_blank" rel="noopener"><strong>Clustering</strong></a> — Apache Hudi documentation. Scheduling strategies, inline against asynchronous execution, and the cleaner.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>
