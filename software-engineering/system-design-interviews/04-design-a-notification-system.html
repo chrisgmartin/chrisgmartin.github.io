@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Design a Notification System — System Design Interviews — Whole Systems</title>
+<!-- HEAD:seo -->
+<meta name="description" content="One API that every team calls, four channels that all fail differently. Preferences, dedupe, collapse, priority queues, provider limits and the receipts that…">
+<link rel="canonical" href="https://christopherm.xyz/software-engineering/system-design-interviews/04-design-a-notification-system">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Design a Notification System — System Design Interviews — Whole Systems">
+<meta property="og:description" content="One API that every team calls, four channels that all fail differently. Preferences, dedupe, collapse, priority queues, provider limits and the receipts that…">
+<meta property="og:url" content="https://christopherm.xyz/software-engineering/system-design-interviews/04-design-a-notification-system">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#brief">The brief</a>
+    <a href="#numbers">Numbers</a>
+    <a href="#api">One API, shaped like an event</a>
+    <a href="#decide">Decide before you send</a>
+    <a href="#queues">Priority queues</a>
+    <a href="#workers">Channel workers and provider adapters</a>
+    <a href="#receipts">Receipts and the notification log</a>
+    <a href="#failures">What goes wrong</a>
+    <a href="#decisions">The finished design</a>
+    <a href="#pushback">What the interviewer will push on</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="03-design-a-chat-system.html">← Previous: Design a Chat System</a>
+    <a href="05-design-a-rate-limiter.html">Next: Design a Rate Limiter →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section B · Five designs</span>
+  <h1>Design a Notification System</h1>
+  <p class="subtitle">One API that every team calls, four channels that all fail differently. Preferences, dedupe, collapse, priority queues, provider limits and the receipts that come back.</p>
+</header>
+
+<section id="brief">
+  <h2>The brief</h2>
+  <p>"Design a notification system." Not a feature but a platform: the orders team, the chat team, security and marketing all need to reach users, and nobody wants four implementations of Apple's push service. It must accept a request to notify a user about an event and deliver it over push, email, SMS or an in-app inbox according to the user's preferences. It should report what happened to each notification. The qualities: a security code must arrive within seconds and must never be delayed by a marketing campaign; nothing may be sent twice; nobody may be sent something they opted out of. Non-goals today: content authoring tools, A/B testing, the analytics warehouse.</p>
+  <p>Ask the one question that changes the design: "Is at-least-once acceptable with dedupe, or must a notification never be sent twice even if the provider lies?" The answer is at-least-once plus dedupe, because the providers you depend on offer nothing stronger.</p>
+</section>
+
+<section id="numbers">
+  <h2>Numbers</h2>
+  <p>Assume 50 million users receiving ten notifications a day: 500 million a day, about 6,000 a second on average. The shape of the load is the interesting part. Transactional traffic (an order shipped, a message arrived) is steady and small. A marketing campaign is a burst: 10 million users in ten minutes is 17,000 a second, three times the average, arriving as one submission. Design for the burst and for keeping it away from the steady traffic.</p>
+  <p>The providers set hard limits you must quote rather than guess. Apple's push service takes a payload of at most 4 KB (4,096 bytes), stores an undelivered notification for up to 30 days depending on the expiration you set, and keeps only one stored notification per app for a device. Firebase Cloud Messaging allows a message to live in its storage for a maximum and default of four weeks, offers normal and high priority, and allows at most four distinct collapse keys per device at a time. Email and SMS vendors rate-limit per account and charge per message, and SMS is expensive enough that a bug which doubles sends is a budget incident.</p>
+</section>
+
+<section id="api">
+  <h2>One API, shaped like an event</h2>
+  <p>Producers call one endpoint and describe what happened, not what to send: <code>notify(user_id, type="order.shipped", data={order: 1042}, idempotency_key="order-1042-shipped")</code>. The platform decides channel, wording and timing from the type and the user's preferences. The alternative, "send this text to this phone number", pushes every decision back into forty producer teams and makes preferences unenforceable. The idempotency key is mandatory: it is how a producer's retry becomes one notification rather than two, the same contract as <a href="../apis/08-caching-concurrency-and-idempotency.html">Idempotency</a> in the API guide.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 260" role="img" aria-label="A notification platform: many producers, one API, preference and dedupe checks, priority queues, channel workers and provider receipts"><defs><marker id="notification-pipeline-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="16" y="36" width="90" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="61.0" y="56.78" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="61.0" dy="0">orders</tspan></text><rect x="16" y="86" width="90" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="61.0" y="106.78" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="61.0" dy="0">chat</tspan></text><rect x="16" y="136" width="90" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="61.0" y="156.78" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="61.0" dy="0">marketing</tspan></text><rect x="16" y="186" width="90" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="61.0" y="206.78" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="61.0" dy="0">security</tspan></text><rect x="136" y="100" width="90" height="56" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="181.0" y="120" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="181.0" dy="0">notify API</tspan></text><text x="181.0" y="136" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="181.0" dy="0">one call</tspan></text><line x1="91.6" y1="72.1" x2="132.0" y2="97.4" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><line x1="109.9" y1="113.2" x2="131.1" y2="117.6" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><line x1="109.9" y1="142.8" x2="131.1" y2="138.4" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><line x1="91.6" y1="183.9" x2="132.0" y2="158.6" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><rect x="256" y="100" width="110" height="56" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="311.0" y="120" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="311.0" dy="0">decide</tspan></text><text x="311.0" y="136" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="311.0" dy="0">prefs · dedupe</tspan><tspan x="311.0" dy="13.75">quiet hours</tspan></text><line x1="230.0" y1="128.0" x2="251.0" y2="128.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><rect x="396" y="56" width="90" height="34" rx="5" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.6"/><text x="441.0" y="76.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="441.0" dy="0">high</tspan></text><rect x="396" y="110" width="90" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="441.0" y="130.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="441.0" dy="0">normal</tspan></text><rect x="396" y="164" width="90" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="441.0" y="184.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="441.0" dy="0">bulk</tspan></text><line x1="369.7" y1="103.2" x2="396.2" y2="91.9" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><line x1="370.0" y1="127.5" x2="391.0" y2="127.4" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><line x1="369.7" y1="151.9" x2="394.7" y2="162.1" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><rect x="516" y="100" width="80" height="56" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="556.0" y="125.14000000000001" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="556.0" dy="0">channel</tspan><tspan x="556.0" dy="13.75">workers</tspan></text><line x1="480.2" y1="91.7" x2="511.5" y2="106.7" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><line x1="490.0" y1="127.4" x2="511.0" y2="127.6" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><line x1="481.5" y1="162.3" x2="511.5" y2="148.5" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><rect x="626" y="36" width="80" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="666.0" y="56.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="666.0" dy="0">APNs / FCM</tspan></text><line x1="599.3" y1="98.5" x2="636.9" y2="72.8" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><rect x="626" y="86" width="80" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="666.0" y="106.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="666.0" dy="0">email</tspan></text><line x1="599.9" y1="118.0" x2="621.1" y2="113.2" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><rect x="626" y="136" width="80" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="666.0" y="156.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="666.0" dy="0">SMS</tspan></text><line x1="599.9" y1="138.0" x2="621.1" y2="142.8" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><rect x="626" y="186" width="80" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="666.0" y="206.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="666.0" dy="0">in-app</tspan></text><line x1="599.3" y1="157.5" x2="636.9" y2="183.2" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#notification-pipeline-ah)"/><text x="360" y="242" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">receipts flow back along the same path: sent, delivered, opened; failures retry with backoff and park in a dead-letter queue</tspan></text></svg><figcaption>Many producers, one API. A decide stage applies preferences, dedupe and quiet hours; priority queues keep security codes ahead of campaigns; channel workers talk to providers and return receipts.</figcaption></figure>
+</section>
+
+<section id="decide">
+  <h2>Decide before you send</h2>
+  <p>The decide stage is a function from (type, user, data) to zero or more channel sends, and it runs before anything is queued. <strong>Preferences</strong>: per user, per type, per channel opt-outs, read from a cache in front of the preferences store; an opt-out that is honoured late is a complaint and sometimes a legal problem. <strong>Dedupe</strong>: the idempotency key is checked against a store with a window of a day or so; a seen key returns the original result. <strong>Frequency caps</strong>: no more than N promotional notifications per user per day, counted in the same store. <strong>Quiet hours</strong>: hold non-urgent sends until the user's morning, by scheduling rather than by sleeping a worker. <strong>Channel choice</strong>: push if a valid token exists, else email, with SMS reserved for types that justify its cost.</p>
+  <p>Keep this stage stateless apart from those lookups, and keep it fast: it runs on every request, and the preference cache is what makes 17,000 a second affordable.</p>
+</section>
+
+<section id="queues">
+  <h2>Priority queues</h2>
+  <p>The security code must not wait behind the campaign, and a queue is first in, first out. So there is not one queue. Three lanes, <strong>high</strong>, <strong>normal</strong> and <strong>bulk</strong>, each its own queue with its own workers, and bulk throttled to a rate the providers and the budget allow. A campaign of 10 million is enqueued as 10 million bulk jobs (or as one job that a worker expands in pages, which keeps the queue small) and drains over an hour; a login code enqueued at the same moment is delivered in seconds because nothing in the high lane is behind it. Queue age per lane is the alarm, not queue length. <a href="../designing-for-scale/06-async-work-and-queues.html">Async Work and Queues</a> covers backpressure, the dead-letter queue and why consumers must be idempotent.</p>
+</section>
+
+<section id="workers">
+  <h2>Channel workers and provider adapters</h2>
+  <p>Workers pull jobs and call a provider through an adapter per channel. The adapter renders the template for the user's language, enforces the provider's limits (the 4 KB payload, the collapse key), signs the request, sends it, and classifies the response. A device token can be reported invalid; the adapter marks it dead so the next decide stage falls through to email. Transient failures retry with exponential backoff and jitter; a provider that is failing broadly trips a circuit breaker per provider so workers stop burning retries on it (<a href="../designing-for-scale/09-reliability-and-degradation.html#circuit-breakers">Circuit Breakers and Bulkheads</a>). Jobs that exhaust retries go to a dead-letter queue with the reason attached, where a human or a replay tool can see them.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 190" role="img" aria-label="Dedupe keeps a retried request from sending twice; collapse replaces an unread notification with its newer version"><defs><marker id="collapse-dedupe-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><text x="180" y="30" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="180" dy="0">Dedupe: same idempotency key, one send</tspan></text><rect x="30" y="56" width="130" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="95.0" y="76.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="95.0" dy="0">key order-1042-shipped</tspan></text><rect x="30" y="104" width="130" height="34" rx="5" style="fill:transparent;stroke:var(--border-strong);stroke-width:1.2" stroke-dasharray="4 3"/><text x="95.0" y="124.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="95.0" dy="0">key order-1042-shipped</tspan></text><rect x="230" y="80" width="90" height="34" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="275.0" y="100.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="275.0" dy="0">sent once</tspan></text><line x1="164.0" y1="82.2" x2="225.0" y2="90.3" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#collapse-dedupe-ah)"/><text x="194.5" y="90.3" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="194.5" dy="0">first</tspan></text><line x1="164.0" y1="111.8" x2="225.0" y2="103.7" style="stroke:var(--text-muted);stroke-width:1.2" stroke-dasharray="3 3" marker-end="url(#collapse-dedupe-ah)"/><text x="194.5" y="112" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="194.5" dy="0">retry: seen</tspan></text><text x="180" y="170" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="180" dy="0">key = event id, kept for the retry window (hours)</tspan></text><line x1="360" y1="40" x2="360" y2="180" style="stroke:var(--text-muted);stroke-width:1.2" stroke-dasharray="4 4"/><text x="540" y="30" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="540" dy="0">Collapse: newer replaces older on the device</tspan></text><rect x="400" y="56" width="150" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="475.0" y="76.78" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="475.0" dy="0">&quot;3 new messages&quot;</tspan></text><rect x="400" y="104" width="150" height="34" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="475.0" y="124.78" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="475.0" dy="0">&quot;7 new messages&quot;</tspan></text><rect x="600" y="80" width="100" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="650.0" y="100.78" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="650.0" dy="0">device shows 1</tspan></text><line x1="554.0" y1="83.8" x2="595.0" y2="89.5" style="stroke:var(--text-muted);stroke-width:1.2" stroke-dasharray="3 3" marker-end="url(#collapse-dedupe-ah)"/><line x1="554.0" y1="110.2" x2="595.0" y2="104.5" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#collapse-dedupe-ah)"/><text x="540" y="170" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="540" dy="0">collapse id = conversation; APNs stores one per app, FCM allows 4 keys</tspan></text></svg><figcaption>Two different protections. Dedupe uses the producer's idempotency key so a retried request sends once. Collapse uses the provider's collapse id so a newer unread notification replaces the older one on the device.</figcaption></figure>
+  <p>Dedupe and collapse are different things and interviewers like to check that you know it. <strong>Dedupe</strong> is on the way in: the same idempotency key within the window produces one send. <strong>Collapse</strong> is on the way out: "3 new messages" followed by "7 new messages" carries the same collapse id, so the device shows one. Apple stores one notification per app for an offline device and the newest wins; Firebase allows four collapse keys per device. Use collapse for counters and summaries, never for a security code, which must each be seen.</p>
+</section>
+
+<section id="receipts">
+  <h2>Receipts and the notification log</h2>
+  <p>Every notification writes a row when it is decided and updates it as it moves: queued, sent, delivered, failed, opened. Providers report delivery and token failures asynchronously; the app reports opens. The log is partitioned by user and keyed by notification id, and it answers two questions that arrive every day: a user's "why did I not get it", answered by reading their last hundred rows, and a product team's "what is our open rate", answered by streaming the same rows into the warehouse. The in-app inbox is the same log filtered to the in-app channel, so it costs nothing extra.</p>
+</section>
+
+<section id="failures">
+  <h2>What goes wrong</h2>
+  <ul>
+    <li><strong>A provider is down for an hour.</strong> Jobs retry with backoff behind a breaker; the queue holds them; the provider's own storage then delivers once it is back, within the expiration set on each message. Transactional types get a short expiration (a code that arrives tomorrow is worse than none); campaigns get a long one.</li>
+    <li><strong>A campaign is submitted twice.</strong> The campaign id is the idempotency key for the whole submission; the second one returns the first's handle. Without that key you send 10 million duplicates, which is why the key is not optional.</li>
+    <li><strong>Token churn.</strong> Devices change tokens on reinstall. Keep tokens per device, not per user; expire tokens that providers reject; refresh on app launch.</li>
+    <li><strong>A worker crashes after the provider accepted and before the log was updated.</strong> The job is redelivered and the adapter would send again. Record "sent" with the provider's message id before acknowledging the job, and make the adapter check the log on retry: at-least-once delivery, idempotent send.</li>
+  </ul>
+</section>
+
+<section id="decisions">
+  <h2>The finished design</h2>
+  <div class="table-scroll">
+  <table>
+    <thead><tr><th>Question</th><th>Decision</th><th>Because</th></tr></thead>
+    <tbody>
+      <tr><td class="term">What do producers send?</td><td>An event with an idempotency key</td><td>Preferences enforced in one place; retries safe</td></tr>
+      <tr><td class="term">Who decides channel and timing?</td><td>A decide stage with cached preferences</td><td>Opt-outs are a contract; 17k/s needs a cache</td></tr>
+      <tr><td class="term">How do codes beat campaigns?</td><td>Three lanes, own queues and workers, bulk throttled</td><td>A queue is FIFO; priority needs separate queues</td></tr>
+      <tr><td class="term">Provider failures?</td><td>Backoff, breaker per provider, dead-letter queue</td><td>Providers fail independently</td></tr>
+      <tr><td class="term">Duplicates?</td><td>Dedupe on the way in; collapse on the way out</td><td>Two different problems</td></tr>
+      <tr><td class="term">What happened to it?</td><td>A log per user, updated by receipts</td><td>Support and analytics ask every day</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section id="pushback">
+  <h2>What the interviewer will push on</h2>
+  <ul>
+    <li><strong>"A campaign of 100 million."</strong> The bulk lane drains at the throttled rate however large the campaign; what changes is the expansion: one job per page of users, so the queue holds thousands of jobs, not a hundred million.</li>
+    <li><strong>"Exactly once?"</strong> Not available from any provider. At-least-once with dedupe at the entrance and an idempotent send is what "exactly once" means here, and the log is where a duplicate would be caught.</li>
+    <li><strong>"Ordering between notifications to one user."</strong> Not guaranteed across lanes, by design. Within a type, include a sequence in the data and let the client render in order; use collapse for the cases where only the newest matters.</li>
+    <li><strong>"A user deletes their account."</strong> Delete preferences and tokens first, so nothing new is decided; the log is retained only as long as policy allows, partitioned by user so the delete is one partition.</li>
+    <li><strong>"Cost."</strong> SMS is the line item. Reserve it for types that justify it, cap it per user, and alarm on the daily count; a bug that doubles sends costs real money within the hour.</li>
+  </ul>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>Why does the API take an event rather than a message to send?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>So channel, wording, timing and preferences are decided in one place rather than in every producer; and so the idempotency key, tied to the event, makes producer retries safe. See <a href="#api">one API</a>.</p></div></details>
+    </li>
+    <li>
+      <p>How does a login code get through while a 10 M campaign is draining?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Separate lanes with separate queues and workers; the campaign sits in the throttled bulk lane and the code goes through the high lane with nothing ahead of it. See <a href="#queues">priority queues</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Dedupe and collapse: what is each for?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Dedupe keeps a retried request from sending twice, using the producer's idempotency key on the way in. Collapse lets a newer unread notification replace an older one on the device, using the provider's collapse id on the way out. See <a href="#workers">channel workers</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Quote two provider limits that a design must respect.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Apple's push payload is at most 4 KB and an undelivered notification is stored for up to 30 days depending on the expiration you set; Firebase stores a message for at most four weeks and allows four collapse keys per device. See <a href="#numbers">numbers</a>.</p></div></details>
+    </li>
+    <li>
+      <p>A worker crashes after the provider accepted the send. How is a duplicate avoided?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Record "sent" with the provider's message id before acknowledging the job, and have the adapter check the log on retry. At-least-once delivery plus an idempotent send. See <a href="#failures">what goes wrong</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>A platform, not a feature: one event-shaped API with a mandatory idempotency key, and a decide stage that owns preferences, dedupe, caps and quiet hours.</li>
+    <li>Priority is separate queues, not a flag on a job. Bulk is throttled; queue age per lane is the alarm.</li>
+    <li>Providers set the limits and fail independently: adapters enforce payload and collapse rules, retry with backoff behind a breaker per provider, and park failures in a dead-letter queue.</li>
+    <li>A log per user, updated by receipts, answers support and analytics from the same rows.</li>
+  </ul>
+  <p>Every lane above was throttled. The next design is the throttle itself, counted correctly across many machines. <a href="05-design-a-rate-limiter.html">Design a Rate Limiter →</a></p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns" target="_blank" rel="noopener"><strong>Sending notification requests to APNs</strong></a> — Apple Developer Documentation. The 4 KB payload limit, the collapse identifier, expiration and storage of one notification per app, and priority.</li>
+    <li><a href="https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages" target="_blank" rel="noopener"><strong>FCM REST reference: messages</strong></a> — Firebase documentation. The Android config fields: collapse key with its limit of four, priority, and time to live with its four-week maximum and default.</li>
+    <li><a href="https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/" target="_blank" rel="noopener"><strong>Timeouts, retries and backoff with jitter</strong></a> — Marc Brooker, Amazon Builders' Library. Why retries without jitter turn a provider blip into a sustained outage.</li>
+    <li><a href="../designing-for-scale/06-async-work-and-queues.html"><strong>Async Work and Queues</strong></a> — Field Guides. Delivery semantics, idempotent consumers, poison messages and the dead-letter queue.</li>
+    <li><a href="../apis/09-async-webhooks-and-streaming.html"><strong>Async, Webhooks and Streaming</strong></a> — Field Guides. The receipt callbacks are webhooks; this chapter has the contract for them.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

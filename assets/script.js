@@ -128,7 +128,8 @@
       folder: 'software-engineering',
       guides: [
         { name: 'Designing for Scale', folder: 'designing-for-scale' },
-        { name: 'Designing APIs', folder: 'apis' }
+        { name: 'Designing APIs', folder: 'apis' },
+        { name: 'System Design Interviews — Whole Systems', folder: 'system-design-interviews' }
       ]
     },
     {

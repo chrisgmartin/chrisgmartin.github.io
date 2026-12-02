@@ -622,6 +622,17 @@ B['data-platform/open-table-formats-internals']=function(d){
     d.text(330,72,'one atomic swap',{size:10});d.text(60,72,'was',{size:10});
     d.note(200,300,'immutable files · a version names the set · the swap is the commit',{size:9.5});
   };
+B['software-engineering/system-design-interviews']=function(d){
+    d.title('Requirements, numbers, simplest design, then the bottleneck');
+    var a=d.box(20,70,100,40,'brief',{size:10.5}),b=d.box(150,70,100,40,'numbers',{size:10.5,wash:1}),c=d.box(280,70,100,40,'simplest\ndesign',{size:10});
+    d.connect(a,b);d.connect(b,c);
+    var e=d.box(280,160,100,40,'bottleneck',{size:10.5,red:1}),f=d.box(150,160,100,40,'one lever',{size:10.5,wash:1});
+    d.connect(c,e);d.connect(e,f);
+    d.arrow(200,158,200,112,{red:1});d.text(238,138,'repeat',{size:9.5});
+    d.text(330,236,'reads : writes = 40 : 1',{size:10,red:1});
+    d.text(70,236,'say the non-goals',{size:9.5});
+    d.note(200,296,'five designs · one loop · a table of decisions with reasons',{size:9.5});
+  };
 B['data-platform/ooda-loops-case-study-prep']=function(d){
     d.title('What is, what should be, and the gap between');
     var c=d.box(20,70,120,56,'current state\nfacts + sources',{size:10.5}),w=d.box(260,70,120,56,'intended state\nnumber + date',{size:10.5,wash:1});

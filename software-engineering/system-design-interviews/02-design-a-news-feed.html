@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Design a News Feed — System Design Interviews — Whole Systems</title>
+<!-- HEAD:seo -->
+<meta name="description" content="Posts from everyone you follow in 200 ms. Fan-out on read against fan-out on write, the celebrity problem and the hybrid, ids not posts, cursors, and…">
+<link rel="canonical" href="https://christopherm.xyz/software-engineering/system-design-interviews/02-design-a-news-feed">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Design a News Feed — System Design Interviews — Whole Systems">
+<meta property="og:description" content="Posts from everyone you follow in 200 ms. Fan-out on read against fan-out on write, the celebrity problem and the hybrid, ids not posts, cursors, and…">
+<meta property="og:url" content="https://christopherm.xyz/software-engineering/system-design-interviews/02-design-a-news-feed">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#brief">The brief</a>
+    <a href="#numbers">Numbers</a>
+    <a href="#pull">First draft: build the feed when it is asked for</a>
+    <a href="#push">Flip it: deliver posts when they are written</a>
+    <a href="#celebrity">The celebrity problem and the hybrid</a>
+    <a href="#active-only">Feeds nobody reads</a>
+    <a href="#scrolling">Scrolling with cursors</a>
+    <a href="#derived">The feed cache is wiped</a>
+    <a href="#decisions">The finished design</a>
+    <a href="#pushback">What the interviewer will push on</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="01-the-method.html">← Previous: The Method</a>
+    <a href="03-design-a-chat-system.html">Next: Design a Chat System →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section B · Five designs</span>
+  <h1>Design a News Feed</h1>
+  <p class="subtitle">Posts from everyone you follow in 200 ms. Fan-out on read against fan-out on write, the celebrity problem and the hybrid, ids not posts, cursors, and rebuilding derived data.</p>
+</header>
+
+<section id="brief">
+  <h2>The brief</h2>
+  <p>"Design the home feed for a social app." People follow each other; the home screen shows recent posts from everyone you follow, newest first. Expanded with the three questions from <a href="01-the-method.html">chapter 01</a>: it must let a user post and let a user read a feed. It should let a user scroll back through older posts. The qualities: opening the feed must feel instant, call it 200 ms at the 99th percentile, and a new post should reach followers within a few seconds, not instantly and not for everyone at once. Ask whether eventual consistency is acceptable; the answer is yes, and that single answer is what makes the design below possible. Non-goals today: ranking, media, search, ads.</p>
+  <div class="callout insight">
+    <span class="callout-label">Notice the freedom</span>
+    <p>"Within a few seconds, not necessarily the same instant for everyone" is the requirement that lets the work move off the read path. Deciding what does not need to be immediate is what makes large systems buildable. Say it out loud; it is a judgement point.</p>
+  </div>
+</section>
+
+<section id="numbers">
+  <h2>Numbers</h2>
+  <p>Assume 100 million daily users who each open the feed eight times: 800 million feed loads a day, about 8,000 a second on average and 25,000 at peak. They write 20 million posts a day, about 200 a second, 700 at peak. The median user follows 300 accounts; the largest account has 40 million followers. Posts are small, a kilobyte with metadata: 20 GB a day, about 7 TB a year, which is a storage problem for a database but not an interesting one.</p>
+  <p>Two numbers drive everything. Feeds are read 40 times more often than posts are written, and every feed draws on 300 sources. Write those two on the board and leave them there.</p>
+</section>
+
+<section id="pull">
+  <h2>First draft: build the feed when it is asked for</h2>
+  <p>Store posts in a table keyed by author and post id, partitioned by author so a user's own timeline is one partition. To build Alice's feed: fetch the 300 accounts she follows, fetch the latest posts of each, merge by time, return the top 20. This is <strong>fan-out on read</strong>, the pull model. Posting costs one insert, a new post is visible to everyone the moment it commits, nothing is precomputed so nothing can go stale. For a small product it is the right design, and you should say so.</p>
+  <p>Then do the arithmetic. 8,000 feed loads a second times 300 lookups is 2.4 million lookups a second, and at peak 7.5 million, mostly recomputing a result identical to what the same person saw a minute ago. Each load also waits for the slowest of 300 partitions, which is the fan-out tail from <a href="../designing-for-scale/08-tail-latency-and-capacity.html#fan-out">Tail Latency</a>: at 300 calls, nearly every request meets some partition's bad moment. The expensive work sits on the path that runs 40 times more often.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 270" role="img" aria-label="Fan-out on read gathers from 300 authors at read time; fan-out on write delivers each post to follower lists as it is written"><defs><marker id="fanout-read-write-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><text x="180" y="26" text-anchor="middle" font-size="12.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="180" dy="0">Fan-out on read (pull)</tspan></text><rect x="30" y="110" width="90" height="44" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="75.0" y="130" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="75.0" dy="0">reader</tspan></text><text x="75.0" y="146" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="75.0" dy="0">opens feed</tspan></text><rect x="160" y="110" width="80" height="44" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="200.0" y="136.14" text-anchor="middle" font-size="11.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="200.0" dy="0">feed svc</tspan></text><line x1="124.0" y1="132.0" x2="155.0" y2="132.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#fanout-read-write-ah)"/><rect x="270" y="54" width="70" height="28" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="305.0" y="71.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="305.0" dy="0">author 1</tspan></text><line x1="239.5" y1="107.9" x2="277.8" y2="84.6" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#fanout-read-write-ah)"/><rect x="270" y="92" width="70" height="28" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="305.0" y="109.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="305.0" dy="0">author 2</tspan></text><line x1="243.9" y1="121.1" x2="265.1" y2="115.9" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#fanout-read-write-ah)"/><rect x="270" y="130" width="70" height="28" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="305.0" y="147.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="305.0" dy="0">author 3</tspan></text><line x1="244.0" y1="137.0" x2="265.0" y2="139.4" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#fanout-read-write-ah)"/><rect x="270" y="168" width="70" height="28" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="305.0" y="185.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="305.0" dy="0">author 4</tspan></text><line x1="243.6" y1="152.8" x2="271.1" y2="165.9" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#fanout-read-write-ah)"/><rect x="270" y="206" width="70" height="28" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="305.0" y="223.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="305.0" dy="0">…300</tspan></text><line x1="229.3" y1="156.6" x2="284.5" y2="202.8" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#fanout-read-write-ah)"/><text x="180" y="246" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="180" dy="0">300 lookups per feed load; merge, sort, page</tspan><tspan x="180" dy="12.5">the work runs on the side that happens 40x more</tspan></text><line x1="360" y1="36" x2="360" y2="258" style="stroke:var(--text-muted);stroke-width:1.2" stroke-dasharray="4 4"/><text x="540" y="26" text-anchor="middle" font-size="12.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="540" dy="0">Fan-out on write (push)</tspan></text><rect x="390" y="110" width="80" height="44" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="430.0" y="130" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="430.0" dy="0">author</tspan></text><text x="430.0" y="146" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="430.0" dy="0">posts</tspan></text><rect x="500" y="110" width="80" height="44" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="540.0" y="129.14000000000001" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="540.0" dy="0">fan-out</tspan><tspan x="540.0" dy="13.75">worker</tspan></text><line x1="474.0" y1="132.0" x2="495.0" y2="132.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#fanout-read-write-ah)"/><text x="484.5" y="104" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="484.5" dy="0">queue</tspan></text><rect x="620" y="54" width="80" height="28" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="660.0" y="71.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="660.0" dy="0">list f1</tspan></text><line x1="583.5" y1="108.8" x2="629.3" y2="84.4" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#fanout-read-write-ah)"/><rect x="620" y="92" width="80" height="28" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="660.0" y="109.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="660.0" dy="0">list f2</tspan></text><line x1="583.9" y1="122.5" x2="615.1" y2="115.7" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#fanout-read-write-ah)"/><rect x="620" y="130" width="80" height="28" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="660.0" y="147.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="660.0" dy="0">list f3</tspan></text><line x1="584.0" y1="136.4" x2="615.0" y2="139.5" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#fanout-read-write-ah)"/><rect x="620" y="168" width="80" height="28" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="660.0" y="185.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="660.0" dy="0">list f4</tspan></text><line x1="583.7" y1="150.2" x2="621.8" y2="166.1" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#fanout-read-write-ah)"/><rect x="620" y="206" width="80" height="28" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="660.0" y="223.6" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="660.0" dy="0">…list f300</tspan></text><line x1="573.2" y1="156.4" x2="636.9" y2="203.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#fanout-read-write-ah)"/><text x="540" y="246" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="540" dy="0">300 small cache writes per post; a feed load is one read</tspan><tspan x="540" dy="12.5">each list holds ids only, newest first</tspan></text></svg><figcaption>Pull gathers 300 timelines on every read; push writes each post into 300 lists once. The ratio says which side should carry the work.</figcaption></figure>
+</section>
+
+<section id="push">
+  <h2>Flip it: deliver posts when they are written</h2>
+  <p>Give every user a ready-made feed: a list in a cache, newest first, holding post ids. When Ana posts, the post is written to the post store, then a <strong>fan-out worker</strong> looks up her followers and appends the post id to each of their lists. Opening the feed is one read of one list. This is <strong>fan-out on write</strong>, the push model, and it is how Twitter built home timelines once reads dominated: a fan-out service writing into per-user Redis timelines, described in the "Timelines at Scale" talk cited below.</p>
+  <p>The fan-out runs behind a queue (<a href="../designing-for-scale/06-async-work-and-queues.html">Async Work and Queues</a>): the post request returns as soon as the post is stored and the fan-out job is enqueued, and followers see it a second or two later, which the brief allows. The arithmetic now works the other way: 200 posts a second times 300 followers is 60,000 small cache writes a second, 210,000 at peak, against 7.5 million lookups. A cache cluster does that without noticing.</p>
+  <h3>Store ids, not posts</h3>
+  <p>Each feed list holds post ids only, eight bytes apiece, and only the newest 800 or so. Reading the feed fetches the ids, then fetches the posts in one batch from a post cache backed by the post store; call it hydration. One copy of every post means an edit or delete happens in one place and is applied as lists are read: a deleted post simply does not hydrate. Storing whole posts in every follower's list would copy each post 300 times and make deletes a chase through millions of lists.</p>
+  <p>Size it: 100 million users times 800 ids times 8 bytes is 640 GB of ids, about 1.3 TB with cache overhead. A large cluster but an ordinary one, sharded by user id. The lists are a cache; losing them is a problem of rebuild time, not of data loss, which matters below.</p>
+</section>
+
+<section id="celebrity">
+  <h2>The celebrity problem and the hybrid</h2>
+  <p>An account with 40 million followers posts. That one post becomes 40 million list writes. At 100,000 writes a second it takes almost seven minutes, and because the fan-out queue is in order, everyone else's posts wait behind it. It is the hot-key problem from <a href="../designing-for-scale/04-scaling-the-database.html#hot-partitions">Hot Partitions</a>: a design tuned for the median (300) meets a key five orders of magnitude bigger. Averages hide this; a few thousand accounts have millions of followers, and they post at the busiest moments.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 220" role="img" aria-label="The hybrid feed: a precomputed list for ordinary follows, celebrity timelines pulled and merged at read time"><defs><marker id="hybrid-feed-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="16" y="86" width="90" height="48" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="61.0" y="106" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="61.0" dy="0">reader</tspan></text><text x="61.0" y="122" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="61.0" dy="0">opens feed</tspan></text><rect x="146" y="86" width="110" height="48" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="201.0" y="114.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="201.0" dy="0">feed service</tspan></text><line x1="110.0" y1="110.0" x2="141.0" y2="110.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#hybrid-feed-ah)"/><rect x="316" y="36" width="170" height="44" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="401.0" y="56" text-anchor="middle" font-size="11.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="401.0" dy="0">feed list (ids, cap 800)</tspan></text><text x="401.0" y="72" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="401.0" dy="0">pushed by fan-out workers</tspan></text><rect x="316" y="100" width="170" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="401.0" y="120.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="401.0" dy="0">celebrity A timeline</tspan></text><rect x="316" y="146" width="170" height="34" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="401.0" y="166.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="401.0" dy="0">celebrity B timeline</tspan></text><line x1="259.9" y1="94.7" x2="311.5" y2="81.3" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#hybrid-feed-ah)"/><text x="285.7" y="92.0" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="285.7" dy="0">1 read</tspan></text><line x1="260.0" y1="112.1" x2="311.0" y2="113.9" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#hybrid-feed-ah)"/><text x="272" y="120" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="272" dy="0">k reads</tspan></text><line x1="259.9" y1="125.6" x2="332.0" y2="144.7" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#hybrid-feed-ah)"/><rect x="536" y="86" width="90" height="48" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="581.0" y="107.01" text-anchor="middle" font-size="11.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="581.0" dy="0">merge</tspan><tspan x="581.0" dy="14.38">by id</tspan></text><line x1="481.0" y1="81.1" x2="531.2" y2="95.6" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#hybrid-feed-ah)"/><line x1="490.0" y1="113.5" x2="531.0" y2="111.9" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#hybrid-feed-ah)"/><line x1="462.6" y1="144.9" x2="531.2" y2="124.7" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#hybrid-feed-ah)"/><rect x="646" y="86" width="60" height="48" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="676.0" y="113.96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="676.0" dy="0">hydrate</tspan></text><line x1="630.0" y1="110.0" x2="641.0" y2="110.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#hybrid-feed-ah)"/><text x="360" y="206" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">threshold: accounts above ~100,000 followers are never fanned out; k is the handful of them the reader follows</tspan></text></svg><figcaption>The hybrid: ordinary follows arrive by push into the reader's list; the few celebrities they follow are pulled from their own cached timelines and merged at read time.</figcaption></figure>
+  <p>Treat the two kinds of account differently. Ordinary users keep fan-out on write. Accounts above a threshold, say 100,000 followers, are never fanned out. When Alice opens her feed, the service reads her list, then pulls the latest posts of the handful of celebrities she follows, each one a single cached timeline, and merges the two by post id. A few extra reads per feed load instead of 40 million writes per post. Twitter's talk describes exactly this split: high-follower accounts merged in at read time.</p>
+  <p>Neither pure strategy survives real data. The hybrid splits along the dimension that is skewed, which is the general lesson: when a design fails at one extreme of the distribution, add a second path for that extreme rather than redesigning for it.</p>
+</section>
+
+<section id="active-only">
+  <h2>Feeds nobody reads</h2>
+  <p>Of everyone who follows Ana, perhaps a third opened the app this month. Fanning out to the rest fills memory with lists nobody looks at. Fan out only to followers active in the last 30 days and let the other lists expire. When a lapsed user returns, build their feed once by the pull path, cache it, and resume pushing. The pull path never goes away: it is how feeds are created, repaired and rebuilt. Push is an optimisation layered on top of it, and saying that sentence in the room shows you know which is the truth and which is the convenience.</p>
+</section>
+
+<section id="scrolling">
+  <h2>Scrolling with cursors</h2>
+  <p>Alice scrolls for more. "Page 2" as "skip 20, take 20" breaks the moment three new posts arrive at the top: she sees three posts twice. Use a cursor: "give me 20 posts older than post 9017". The position is tied to a post, not to a count, so new arrivals cannot shift it. Time-ordered ids make this trivial, because "older than" is "id less than"; <a href="../designing-for-scale/04-scaling-the-database.html#unique-ids">Unique IDs at Scale</a> covers Snowflake-style ids that sort by time without a central counter, and <a href="../apis/03-pagination-filtering-and-fields.html">Pagination</a> covers the cursor contract.</p>
+</section>
+
+<section id="derived">
+  <h2>The feed cache is wiped</h2>
+  <p>A bad deploy flushes the feed cache. Every list is gone and nothing of value is lost: posts and the follow graph are the source of truth; feed lists are derived data that can be rebuilt from them. The danger is the stampede, millions of users rebuilding by pull at the same moment, which is the <a href="../designing-for-scale/03-caching.html#stampede">cache stampede</a> at the scale of the whole product. Rebuild lazily, only when a user opens the app; cap how many rebuilds run at once; serve a shorter feed until the cache is warm. Know which of your data is the truth and which is a convenience, and be strict about the first so you can be relaxed about the second.</p>
+</section>
+
+<section id="decisions">
+  <h2>The finished design</h2>
+  <div class="table-scroll">
+  <table>
+    <thead><tr><th>Question</th><th>Decision</th><th>Because</th></tr></thead>
+    <tbody>
+      <tr><td class="term">Build feeds when?</td><td>At write time (push), behind a queue</td><td>40 reads per post; 60k writes/s beats 2.4 M lookups/s</td></tr>
+      <tr><td class="term">Celebrities?</td><td>Never fanned out; pulled and merged at read</td><td>40 M writes per post otherwise</td></tr>
+      <tr><td class="term">What is in a feed entry?</td><td>Post ids only, newest 800, hydrated on read</td><td>One copy of each post; 1.3 TB of lists</td></tr>
+      <tr><td class="term">Idle users?</td><td>No fan-out after 30 days; rebuild by pull</td><td>Unread feeds cost memory</td></tr>
+      <tr><td class="term">Scrolling?</td><td>Cursor on post id</td><td>New posts shift page numbers</td></tr>
+      <tr><td class="term">Cache lost?</td><td>Rebuild lazily, capped</td><td>Lists are derived; the stampede is the risk</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>A ranked feed adds one stage, score the candidates before returning them, and the plumbing underneath does not change. Say that when ranking comes up, and do not design it unless asked.</p>
+</section>
+
+<section id="pushback">
+  <h2>What the interviewer will push on</h2>
+  <ul>
+    <li><strong>"A user follows 5,000 accounts."</strong> Push still works: their list fills faster and the cap of 800 means they see only the newest. The pull rebuild is the expensive case; cap the sources consulted and accept a partial rebuild.</li>
+    <li><strong>"Posts can be edited."</strong> One copy, so one write; lists hold ids, so readers see the edit on next hydration. If the post cache holds rendered posts, invalidate that one key.</li>
+    <li><strong>"A delete must disappear everywhere within a second."</strong> Hydration drops it as soon as the post store and post cache say deleted. Lists are never scrubbed; that is the point of ids.</li>
+    <li><strong>"Posts visible to friends only."</strong> Check visibility at hydration against the viewer, not at fan-out: privacy settings change after the fan-out ran.</li>
+    <li><strong>"What if the fan-out queue falls behind?"</strong> Posts are already stored; followers see them late, which the brief allows. Alarm on queue age, add workers, and shed the celebrity-sized jobs to their own queue so they cannot block the median.</li>
+  </ul>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>State the two numbers that decide this design and what each one decides.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Reads outnumber writes 40 to 1, which moves the work to write time. Every feed draws on 300 sources, which is the per-post fan-out and the per-read lookup count that pull cannot afford. See <a href="#numbers">numbers</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why do feed lists hold post ids rather than posts?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>One copy of each post, so edits and deletes happen in one place and apply at hydration; and the lists stay small, 640 GB of ids for 100 M users rather than a hundred times that. See <a href="#push">store ids, not posts</a>.</p></div></details>
+    </li>
+    <li>
+      <p>An account has 40 M followers. What goes wrong with pure push, and what is the fix?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>One post becomes 40 M list writes, minutes of work that blocks everyone else's fan-out. Accounts above a threshold are not fanned out; readers pull their timelines and merge at read time. See <a href="#celebrity">the celebrity problem</a>.</p></div></details>
+    </li>
+    <li>
+      <p>The feed cache is lost. What is lost, and what is the real risk?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Nothing of record: lists are derived from posts and the follow graph. The risk is the stampede of rebuilds, so rebuild lazily and cap concurrency. See <a href="#derived">the feed cache is wiped</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why check visibility at hydration rather than at fan-out?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Privacy settings and relationships change after the fan-out ran; the list is a hint, and the viewer's right to see each post is decided when it is shown. See <a href="#pushback">what the interviewer will push on</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>When reads far outnumber writes, move the work to write time: fan out each post into follower lists behind a queue.</li>
+    <li>Lists hold ids, capped and hydrated on read, so there is one copy of each post.</li>
+    <li>The distribution is skewed, so the design has two paths: push for the median, pull and merge for the famous.</li>
+    <li>Feeds are derived data. Pull is the truth path that creates and rebuilds them; push is the optimisation.</li>
+  </ul>
+  <p>The next design flips every priority: late and approximate is forbidden, and the connection itself is the resource. <a href="03-design-a-chat-system.html">Design a Chat System →</a></p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://www.infoq.com/presentations/Twitter-Timeline-Scalability/" target="_blank" rel="noopener"><strong>Timelines at Scale</strong></a> — Raffi Krikorian, QCon talk on InfoQ, 2013. Twitter's fan-out service writing home timelines into Redis, and high-follower accounts merged in at read time: the production version of this chapter.</li>
+    <li><a href="https://dataintensive.net/" target="_blank" rel="noopener"><strong>Designing Data-Intensive Applications</strong></a> — Martin Kleppmann, O'Reilly, 2017. Chapter 1 uses the Twitter timeline to introduce describing load, and chapter 11 treats materialised views, which is what a feed list is.</li>
+    <li><a href="../designing-for-scale/08-tail-latency-and-capacity.html#push-pull"><strong>Push or pull: where the fan-out happens</strong></a> — Field Guides. The general version of the read-time versus write-time decision, with the ratio and the skew as the two tests.</li>
+    <li><a href="../designing-for-scale/03-caching.html"><strong>Caching</strong></a> — Field Guides. Invalidation and the stampede, both of which this design meets at full scale.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

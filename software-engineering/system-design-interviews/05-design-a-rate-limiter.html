@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Design a Rate Limiter — System Design Interviews — Whole Systems</title>
+<!-- HEAD:seo -->
+<meta name="description" content="Give every client a fair budget without slowing the request. Four counting rules, shared counters in Redis made atomic with Lua, local fallbacks, and what to…">
+<link rel="canonical" href="https://christopherm.xyz/software-engineering/system-design-interviews/05-design-a-rate-limiter">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Design a Rate Limiter — System Design Interviews — Whole Systems">
+<meta property="og:description" content="Give every client a fair budget without slowing the request. Four counting rules, shared counters in Redis made atomic with Lua, local fallbacks, and what to…">
+<meta property="og:url" content="https://christopherm.xyz/software-engineering/system-design-interviews/05-design-a-rate-limiter">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#brief">The brief</a>
+    <a href="#numbers">Numbers</a>
+    <a href="#placement">Where it runs</a>
+    <a href="#algorithms">Four ways to count</a>
+    <a href="#race">The race, and the fix</a>
+    <a href="#response">What to say in the 429</a>
+    <a href="#tiers">More than one limiter</a>
+    <a href="#decisions">The finished design</a>
+    <a href="#pushback">What the interviewer will push on</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="04-design-a-notification-system.html">← Previous: Design a Notification System</a>
+    <a href="06-design-ride-dispatch.html">Next: Design Ride Dispatch →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section B · Five designs</span>
+  <h1>Design a Rate Limiter</h1>
+  <p class="subtitle">Give every client a fair budget without slowing the request. Four counting rules, shared counters in Redis made atomic with Lua, local fallbacks, and what to say in the 429.</p>
+</header>
+
+<section id="brief">
+  <h2>The brief</h2>
+  <p>"Design a rate limiter for our API." It must decide, for every request, whether the client identified by a key (an API key, a user, an IP) has exceeded its budget, and reject the excess with a response that says when to try again. It should support different limits per client tier and per endpoint. The qualities: the decision must add almost nothing to request latency, it must be consistent enough that a client cannot get ten times its budget by spreading requests across servers, and the limiter must never become the outage. Ask the question that matters: "Does an occasional small overshoot matter?" It does not, and that permission is what makes the cheap algorithms acceptable.</p>
+  <p>This is a smaller system than the others, which is why interviewers use it: there is time to go all the way down to the data structure and the race condition.</p>
+</section>
+
+<section id="numbers">
+  <h2>Numbers</h2>
+  <p>Assume the gateway handles 100,000 requests a second across twenty nodes, from about a million distinct keys active in any minute. The decision budget is one millisecond; a round trip to a store in the same availability zone is a few hundred microseconds, so one round trip per request is affordable and two are not. State per key is a counter and a timestamp, under 100 bytes: a million keys is 100 MB, which fits anywhere. The limiter's own load is the API's load, 100,000 operations a second against that store, which a single Redis node can serve and a small cluster serves comfortably.</p>
+</section>
+
+<section id="placement">
+  <h2>Where it runs</h2>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 230" role="img" aria-label="Where the limiter runs: gateway nodes share counters in Redis, run a Lua script for an atomic check, and fail open if Redis is down"><defs><marker id="limiter-placement-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="16" y="94" width="80" height="44" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="56.0" y="120.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="56.0" dy="0">clients</tspan></text><rect x="126" y="94" width="60" height="44" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="156.0" y="120.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="156.0" dy="0">LB</tspan></text><line x1="100.0" y1="116.0" x2="121.0" y2="116.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#limiter-placement-ah)"/><rect x="226" y="40" width="120" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="286.0" y="60" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="286.0" dy="0">gateway 1</tspan></text><text x="286.0" y="76" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="286.0" dy="0">limiter middleware</tspan></text><rect x="226" y="96" width="120" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="286.0" y="116" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="286.0" dy="0">gateway 2</tspan></text><text x="286.0" y="132" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="286.0" dy="0">limiter middleware</tspan></text><rect x="226" y="152" width="120" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="286.0" y="172" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="286.0" dy="0">gateway 3</tspan></text><text x="286.0" y="188" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="286.0" dy="0">limiter middleware</tspan></text><line x1="189.7" y1="101.5" x2="235.0" y2="82.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#limiter-placement-ah)"/><line x1="190.0" y1="116.0" x2="221.0" y2="116.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#limiter-placement-ah)"/><line x1="189.7" y1="130.5" x2="235.0" y2="150.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#limiter-placement-ah)"/><rect x="426" y="72" width="140" height="88" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="496.0" y="92" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="496.0" dy="0">Redis</tspan></text><text x="496.0" y="108" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="496.0" dy="0">key: user:{id}:{min}</tspan><tspan x="496.0" dy="13.75">Lua: INCR + EXPIRE</tspan><tspan x="496.0" dy="13.75">atomic, ~0.2 ms</tspan></text><line x1="349.9" y1="77.0" x2="421.2" y2="96.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#limiter-placement-ah)"/><line x1="350.0" y1="116.0" x2="421.0" y2="116.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#limiter-placement-ah)"/><line x1="349.9" y1="155.0" x2="421.2" y2="136.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#limiter-placement-ah)"/><rect x="616" y="94" width="90" height="44" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="661.0" y="120.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="661.0" dy="0">upstream</tspan></text><line x1="570.0" y1="116.0" x2="611.0" y2="116.0" style="stroke:var(--text-muted);stroke-width:1.2" stroke-dasharray="3 3" marker-end="url(#limiter-placement-ah)"/><text x="590.5" y="90" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="590.5" dy="0">allowed</tspan></text><text x="640" y="170" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="640" dy="0">429 + Retry-After</tspan><tspan x="640" dy="12.5">if denied</tspan></text><text x="360" y="210" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">Redis unreachable: fail open with a local per-node bucket, and alarm. A dead limiter must not take the API with it.</tspan></text></svg><figcaption>The limiter is middleware in every gateway node; counters live in Redis so all nodes see one budget; a Lua script makes the check-and-increment atomic; if Redis is unreachable the node falls back to a local bucket and alarms.</figcaption></figure>
+  <p>The limiter is middleware in the gateway, the first thing a request meets after authentication identifies its key. The counters cannot live in the gateway's memory, because twenty nodes with their own counters give every client twenty budgets. They live in a shared store, Redis in practice, keyed by client and window, and every node consults the same counter. Stripe describes exactly this: token buckets per user implemented in Redis, checked on every API request. Cloudflare's version keeps the counters per data centre in a memcached cluster behind Twemproxy, consistent-hashed across servers, because their anycast routing keeps one client's requests inside one data centre.</p>
+  <p>The store is the limiter's dependency and therefore its failure mode. Stripe's rule: catch every exception at every level so a Redis outage or a bug in the limiter <strong>fails open</strong> and the API keeps serving. A limiter that fails closed has turned a protective component into a single point of failure for the whole product. Fail open into a local per-node bucket sized at the budget divided by the node count, and alarm loudly.</p>
+</section>
+
+<section id="algorithms">
+  <h2>Four ways to count</h2>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 280" role="img" aria-label="Four counting rules compared: fixed window, sliding window counter, token bucket and leaky bucket"><defs><marker id="limiter-algorithms-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="16" y="28" width="164" height="150" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="98" y="50" text-anchor="middle" font-size="12.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="98" dy="0">Fixed window</tspan></text><text x="98" y="70" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="98" dy="0">count per clock minute</tspan><tspan x="98" dy="12.5">resets at :00</tspan></text><rect x="36" y="100" width="36" height="40" rx="2" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="80" y="100" width="36" height="40" rx="2" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="124" y="100" width="36" height="40" rx="2" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><text x="98" y="156" text-anchor="middle" font-size="10" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="98" dy="0">|  |  |</tspan></text><text x="98" y="200" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="98" dy="0">burst: 2x at the boundary</tspan></text><rect x="192" y="28" width="164" height="150" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="274" y="50" text-anchor="middle" font-size="12.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="274" dy="0">Sliding window counter</tspan></text><text x="274" y="70" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="274" dy="0">prev × overlap + current</tspan><tspan x="274" dy="12.5">Cloudflare: 0.003% wrong</tspan></text><rect x="212" y="100" width="60" height="40" rx="2" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1"/><rect x="276" y="100" width="60" height="40" rx="2" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="236" y="96" width="76" height="48" rx="2" style="fill:transparent;stroke:var(--accent);stroke-width:1.4" stroke-dasharray="3 2"/><text x="274" y="158" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="274" dy="0">window slides</tspan></text><text x="274" y="200" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="274" dy="0">cheap, close enough</tspan></text><rect x="368" y="28" width="164" height="150" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="450" y="50" text-anchor="middle" font-size="12.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="450" dy="0">Token bucket</tspan></text><text x="450" y="70" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="450" dy="0">r tokens/s refill, cap b</tspan><tspan x="450" dy="12.5">take one per request</tspan></text><rect x="424" y="96" width="52" height="48" rx="3" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="426" y="118" width="48" height="24" rx="2" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:transparent;stroke-width:0"/><line x1="450" y1="82" x2="450" y2="94" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#limiter-algorithms-ah)"/><text x="450" y="158" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="450" dy="0">refill r · cap b</tspan></text><text x="450" y="200" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="450" dy="0">allows bursts up to b</tspan></text><rect x="544" y="28" width="164" height="150" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="626" y="50" text-anchor="middle" font-size="12.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="626" dy="0">Leaky bucket</tspan></text><text x="626" y="70" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="626" dy="0">queue drains at r</tspan><tspan x="626" dy="12.5">full queue rejects</tspan></text><rect x="600" y="96" width="52" height="40" rx="3" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="602" y="108" width="48" height="26" rx="2" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:transparent;stroke-width:0"/><line x1="626" y1="138" x2="626" y2="150" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#limiter-algorithms-ah)"/><text x="626" y="162" text-anchor="middle" font-size="9.5" style="font-family:var(--mono);fill:var(--text-muted)"><tspan x="626" dy="0">drain at r</tspan></text><text x="626" y="200" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="626" dy="0">smooths, adds delay</tspan></text><text x="360" y="240" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">shaded: the two most engineers pick in the room. Fixed window is the strawman; sliding log is exact and too costly.</tspan></text><text x="360" y="262" text-anchor="middle" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="360" dy="0">Stripe runs token buckets in Redis; Cloudflare chose the sliding window counter because memcached only had GET, SET and INCR.</tspan></text></svg><figcaption>Fixed window is simple and bursts at the boundary; the sliding window counter weights the previous window by its overlap; token bucket refills at a rate and allows bursts up to its capacity; leaky bucket drains a queue at a constant rate.</figcaption></figure>
+  <p><strong>Fixed window</strong> counts requests per clock minute. One key, one counter, reset at the boundary. Its flaw is the boundary: a client allowed 100 a minute can send 100 at 11:59:59 and 100 at 12:00:00, twice its budget in two seconds. <strong>Sliding log</strong> stores the timestamp of every request and counts those within the last minute. Exact, and the memory is proportional to the request rate per key, which is the wrong direction for a limiter. Cloudflare rejected it for that reason.</p>
+  <p><strong>Sliding window counter</strong> keeps two fixed-window counters, the current and the previous, and estimates the rate as the previous count weighted by how much of the previous window still overlaps the sliding minute, plus the current count. Cloudflare's worked example: 42 requests in the previous minute, 18 so far in a current minute that started 15 seconds ago, gives 42 × 0.75 + 18 = 49.5 against a limit of 50. They measured it over 400 million requests: 0.003% of decisions wrong, with an average difference of 6% between the estimate and the true rate. Two counters per key, three operations, no timestamps. It assumes requests were spread evenly across the previous window, and that is the overshoot the brief allowed.</p>
+  <p><strong>Token bucket</strong> gives each key a bucket of capacity b that refills at r tokens a second; a request takes a token or is rejected. It allows a burst of b after a quiet period and a sustained rate of r, which matches how clients behave and lets you say "100 a second with bursts to 500" in the documentation. Stripe uses it. <strong>Leaky bucket</strong> is the mirror image: requests queue and drain at a constant rate, which smooths traffic but adds delay, and Cloudflare dropped it because its two parameters are hard to tune and the check needs several operations that memcached cannot do atomically. For an API gateway, choose token bucket when you want to describe bursts to clients, and the sliding window counter when the store only offers increments.</p>
+</section>
+
+<section id="race">
+  <h2>The race, and the fix</h2>
+  <p>Two gateway nodes handle the same client's requests in the same millisecond. Both read the counter, both see 99 of 100, both allow, and the counter becomes 101. A read followed by a write is two operations, and nothing between them is atomic. At 100,000 requests a second this is not rare. The fix is to make the check and the increment one operation on the store. In Redis, a Lua script runs atomically: Redis guarantees that no other command runs while a script executes. The script reads the counters, decides, increments if allowed, sets the expiry, and returns the decision and the remaining budget, in one round trip. Load it once with <code>SCRIPT LOAD</code> and call it by hash with <code>EVALSHA</code>, which Redis documents as the pattern for scripts called on every request.</p>
+  <p>For the token bucket the script stores two values per key, tokens and last-refill timestamp, computes the refill from the elapsed time, and takes a token if one is there. For the sliding window counter it is two <code>INCR</code>s with expiries and a weighted sum. Either way, the whole decision is one atomic operation and the race is gone. Say "Lua script, atomic, one round trip" and the interviewer will tick the box they were waiting to tick.</p>
+</section>
+
+<section id="response">
+  <h2>What to say in the 429</h2>
+  <p>A rejected request gets <code>429 Too Many Requests</code> and a <code>Retry-After</code> header with the seconds until the budget refills. Allowed requests carry the budget too, so well-behaved clients can pace themselves: the IETF draft "RateLimit header fields for HTTP", at version 12 as of November 2026, defines <code>RateLimit</code> and <code>RateLimit-Policy</code> fields for exactly this, and most APIs today send the older <code>X-RateLimit-Limit</code>, <code>-Remaining</code> and <code>-Reset</code> names that the draft lists as common practice. <a href="../apis/07-rate-limits-and-quotas.html">Rate Limits and Quotas</a> has the client-facing contract. Stripe also notes the choice between 429 for "you exceeded your budget" and 503 for "we are shedding load", which are different messages to a client.</p>
+</section>
+
+<section id="tiers">
+  <h2>More than one limiter</h2>
+  <p>A per-key request limiter is the first of several, and Stripe's write-up lists the full set. A <strong>request rate limiter</strong> per user, the one above. A <strong>concurrent requests limiter</strong>, which caps how many requests one user has in flight at once, catching the slow endpoint hammered in parallel that a rate limit misses. A <strong>fleet usage load shedder</strong>, which reserves a share of capacity for critical requests and rejects non-critical ones with 503 once they exceed their allocation. A <strong>worker utilisation load shedder</strong>, the last line, which sheds low-priority traffic such as test-mode requests as workers saturate. The per-key limiter protects users from each other; the shedders protect the service from everyone, and they belong to <a href="../designing-for-scale/09-reliability-and-degradation.html#rate-limiting-shedding">Rate Limiting and Load Shedding</a>.</p>
+  <p>Roll each one out dark first: compute the decision, log what would have been rejected, reject nothing. Stripe's advice, and the only way to find the client whose integration polls every 100 ms before you break it.</p>
+</section>
+
+<section id="decisions">
+  <h2>The finished design</h2>
+  <div class="table-scroll">
+  <table>
+    <thead><tr><th>Question</th><th>Decision</th><th>Because</th></tr></thead>
+    <tbody>
+      <tr><td class="term">Where does it run?</td><td>Gateway middleware; counters in Redis</td><td>Twenty nodes, one budget per client</td></tr>
+      <tr><td class="term">Which algorithm?</td><td>Token bucket (or sliding window counter)</td><td>Bursts described to clients; two counters if the store is dumb</td></tr>
+      <tr><td class="term">The race?</td><td>Lua script: check, increment, expire, atomically</td><td>Read-then-write is two operations</td></tr>
+      <tr><td class="term">Redis down?</td><td>Fail open to a local bucket; alarm</td><td>The limiter must not be the outage</td></tr>
+      <tr><td class="term">The response?</td><td>429, Retry-After, budget headers</td><td>Clients can pace themselves</td></tr>
+      <tr><td class="term">Beyond per-key?</td><td>Concurrency limiter and two load shedders, dark first</td><td>Different failures need different limiters</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section id="pushback">
+  <h2>What the interviewer will push on</h2>
+  <ul>
+    <li><strong>"Multiple regions."</strong> Counters per region, with the budget split or with a small overshoot accepted; a global counter adds a cross-region round trip to every request, which the latency budget forbids. Cloudflare's per-data-centre counters are the model.</li>
+    <li><strong>"Ten thousand tenants with different limits."</strong> The limit is configuration looked up by key tier, cached in the gateway, and passed into the script as arguments; the script does not change.</li>
+    <li><strong>"Redis latency spikes."</strong> A timeout on the limiter call, short, then fail open for that request. The limiter's p99 is part of the API's p99; measure it separately.</li>
+    <li><strong>"Clients that burst then sleep."</strong> That is what the token bucket's capacity is for; size b for the burst you are willing to absorb, r for the sustained rate.</li>
+    <li><strong>"Hot keys in Redis."</strong> One abusive client is one hot key, which is exactly the key you want to reject fast. The script's cost is constant; the node's cost is the client's request rate, which the limiter is about to cut.</li>
+  </ul>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>Why can the counters not live in each gateway's memory?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Twenty nodes with their own counters give each client twenty budgets. The counters must be shared so every node sees one budget per key. See <a href="#placement">where it runs</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Compute the sliding window estimate for 42 requests last minute, 18 this minute, 15 seconds into it, limit 50.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>42 × (45 ÷ 60) + 18 = 31.5 + 18 = 49.5, under 50, so the request is allowed. Cloudflare's own example. See <a href="#algorithms">four ways to count</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Describe the race and the fix in two sentences.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Two nodes read 99 of 100, both allow, and the counter reaches 101 because read and write are separate operations. A Lua script does the check, increment and expiry atomically in one round trip. See <a href="#race">the race</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Redis is unreachable. What does the limiter do, and why?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Fails open: serves the request, falls back to a local per-node bucket, and alarms. A limiter that fails closed makes its store a single point of failure for the API. See <a href="#placement">where it runs</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Name Stripe's four limiters and what each protects.</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Request rate limiter and concurrent requests limiter protect users from each other; fleet usage load shedder and worker utilisation load shedder protect the service from everyone by shedding non-critical and low-priority traffic. See <a href="#tiers">more than one limiter</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>Middleware in the gateway, counters in a shared store, one round trip per request within a one-millisecond budget.</li>
+    <li>Token bucket to describe bursts; sliding window counter when the store only increments. Fixed window is the strawman; sliding log is exact and too costly.</li>
+    <li>Check and increment must be one atomic operation: a Lua script in Redis, called by hash.</li>
+    <li>Fail open. Answer with 429, Retry-After and budget headers. Roll out dark. Add concurrency limits and load shedders as separate limiters.</li>
+  </ul>
+  <p>The last design has a key no other system here has: a position on the map. <a href="06-design-ride-dispatch.html">Design Ride Dispatch →</a></p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://stripe.com/blog/rate-limiters" target="_blank" rel="noopener"><strong>Scaling your API with rate limiters</strong></a> — Paul Tarjan, Stripe, 2017. The four limiters, token buckets in Redis, dark launches and failing open.</li>
+    <li><a href="https://blog.cloudflare.com/counting-things-a-lot-of-different-things/" target="_blank" rel="noopener"><strong>How we built rate limiting capable of scaling to millions of domains</strong></a> — Cloudflare, 2017. The sliding window counter with its worked example and measured accuracy, and why sliding log and leaky bucket were rejected.</li>
+    <li><a href="https://redis.io/docs/latest/develop/programmability/eval-intro/" target="_blank" rel="noopener"><strong>Scripting with Lua</strong></a> — Redis documentation. Atomic execution and the <code>SCRIPT LOAD</code> / <code>EVALSHA</code> pattern.</li>
+    <li><a href="https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers" target="_blank" rel="noopener"><strong>RateLimit header fields for HTTP</strong></a> — IETF HTTP APIs working group, Internet-Draft. The standard fields for telling clients their budget.</li>
+    <li><a href="../apis/07-rate-limits-and-quotas.html"><strong>Rate Limits and Quotas</strong></a> — Field Guides. The client-facing contract: tiers, headers, quotas versus rates.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Design a Chat System — System Design Interviews — Whole Systems</title>
+<!-- HEAD:seo -->
+<meta name="description" content="Ten million open sockets and a promise: every message arrives, in order, once. Stateful gateways, a registry, store-then-deliver, sync by cursor, groups and…">
+<link rel="canonical" href="https://christopherm.xyz/software-engineering/system-design-interviews/03-design-a-chat-system">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Design a Chat System — System Design Interviews — Whole Systems">
+<meta property="og:description" content="Ten million open sockets and a promise: every message arrives, in order, once. Stateful gateways, a registry, store-then-deliver, sync by cursor, groups and…">
+<meta property="og:url" content="https://christopherm.xyz/software-engineering/system-design-interviews/03-design-a-chat-system">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#brief">The brief</a>
+    <a href="#numbers">Numbers</a>
+    <a href="#one-server">First draft: one server, two sockets</a>
+    <a href="#gateways">A hundred servers: where is Bob?</a>
+    <a href="#store-first">Write it down before you pass it on</a>
+    <a href="#offline">Bob is in a tunnel</a>
+    <a href="#duplicates">Sent twice, shown once</a>
+    <a href="#groups-presence">Groups and presence</a>
+    <a href="#gateway-dies">A gateway dies</a>
+    <a href="#decisions">The finished design</a>
+    <a href="#pushback">What the interviewer will push on</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="02-design-a-news-feed.html">← Previous: Design a News Feed</a>
+    <a href="04-design-a-notification-system.html">Next: Design a Notification System →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section B · Five designs</span>
+  <h1>Design a Chat System</h1>
+  <p class="subtitle">Ten million open sockets and a promise: every message arrives, in order, once. Stateful gateways, a registry, store-then-deliver, sync by cursor, groups and presence.</p>
+</header>
+
+<section id="brief">
+  <h2>The brief</h2>
+  <p>"Design a chat system." One-to-one and small-group messaging of the WhatsApp or Messenger kind. It must send a message and deliver it: instantly when the other person is online, waiting for them when they are not, on all of their devices. It should support groups and show who is online. The qualities, in order: no message may be lost, messages appear in the order they were sent, and each appears exactly once. Speed matters, under 200 ms when both people are online, but never at the cost of those three. Non-goals today: search, media, end-to-end encryption, channels with millions of members.</p>
+  <p>Compare the feed. The feed could be late and approximate; chat must be complete and ordered. Same building blocks, opposite priorities, and saying that comparison aloud is worth a minute.</p>
+</section>
+
+<section id="numbers">
+  <h2>Numbers</h2>
+  <p>Assume 30 million daily users sending 50 messages each: 1.5 billion messages a day, about 17,000 a second on average and 50,000 at peak. Messages are small, around 300 bytes with metadata, which is still 450 GB a day and about 165 TB a year. The store is write-heavy and read one way, "the latest messages of conversation X".</p>
+  <p>The unusual number is connections. Chat is pushed, not polled, so every online user holds a connection open. At peak that is 10 million of them. A well-tuned server can hold a few hundred thousand mostly idle sockets; WhatsApp reported over 2 million TCP connections on one FreeBSD and Erlang box in 2012, which is the known upper bound rather than a plan. Call it 200,000 per gateway: 50 gateways, run 80 for headroom and rolling deploys. Ten million sockets is a hundred-machine fact that shapes the design more than the message rate does.</p>
+</section>
+
+<section id="one-server">
+  <h2>First draft: one server, two sockets</h2>
+  <p>Polling wastes requests and adds delay, so each phone opens a WebSocket, one long-lived connection the server can push down at any moment (<a href="../apis/09-async-webhooks-and-streaming.html">Async, Webhooks and Streaming</a> covers the choice against server-sent events and long polling). With one server the rest is trivial: Alice and Bob are both connected to it, Alice's message arrives, the server finds Bob's socket in its own memory and writes to it.</p>
+  <p>Unlike everything in <a href="../designing-for-scale/02-load-balancing-and-statelessness.html">Load Balancing and Statelessness</a>, this server is stateful: Bob's connection lives on one particular machine. That single fact drives the rest of the design.</p>
+</section>
+
+<section id="gateways">
+  <h2>A hundred servers: where is Bob?</h2>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 280" role="img" aria-label="Chat at scale: dumb stateful gateways hold sockets, a stateless chat service holds logic, a registry says which gateway holds whom"><defs><marker id="chat-gateways-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="16" y="60" width="70" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="51.0" y="84.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="51.0" dy="0">Alice</tspan></text><rect x="16" y="180" width="70" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="51.0" y="204.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="51.0" dy="0">Bob</tspan></text><rect x="136" y="60" width="110" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="191.0" y="80" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="191.0" dy="0">gateway 1</tspan></text><text x="191.0" y="96" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="191.0" dy="0">200k sockets</tspan></text><rect x="136" y="180" width="110" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="191.0" y="200" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="191.0" dy="0">gateway 2</tspan></text><text x="191.0" y="216" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="191.0" dy="0">200k sockets</tspan></text><line x1="90.0" y1="80.0" x2="131.0" y2="80.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#chat-gateways-ah)"/><text x="110.5" y="72" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="110.5" dy="0">websocket</tspan></text><line x1="90.0" y1="200.0" x2="131.0" y2="200.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#chat-gateways-ah)"/><text x="110.5" y="192" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="110.5" dy="0">websocket</tspan></text><rect x="316" y="120" width="120" height="44" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="376.0" y="140" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="376.0" dy="0">chat service</tspan></text><text x="376.0" y="156" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="376.0" dy="0">stateless</tspan></text><line x1="249.8" y1="99.7" x2="311.3" y2="120.3" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#chat-gateways-ah)"/><text x="280.5" y="114.0" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="280.5" dy="0">1 send</tspan></text><line x1="312.2" y1="162.0" x2="250.8" y2="181.3" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#chat-gateways-ah)"/><text x="300" y="186" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="300" dy="0">4 deliver</tspan></text><rect x="506" y="36" width="190" height="56" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="601.0" y="56" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="601.0" dy="0">registry</tspan></text><text x="601.0" y="72" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="601.0" dy="0">bob → gateway 2  (TTL, heartbeat)</tspan></text><rect x="506" y="120" width="190" height="44" rx="5" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.6"/><text x="601.0" y="140" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="601.0" dy="0">message store</tspan></text><text x="601.0" y="156" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="601.0" dy="0">partition: conversation</tspan></text><rect x="506" y="196" width="190" height="44" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="601.0" y="216" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="601.0" dy="0">push service</tspan></text><text x="601.0" y="232" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="601.0" dy="0">wake offline devices</tspan></text><line x1="440.0" y1="142.0" x2="501.0" y2="142.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#chat-gateways-ah)"/><text x="470" y="132" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="470" dy="0">2 store + seq</tspan></text><line x1="439.8" y1="119.9" x2="515.5" y2="93.6" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#chat-gateways-ah)"/><text x="452" y="104" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="452" dy="0">3 where is Bob?</tspan></text><line x1="439.8" y1="163.5" x2="531.1" y2="194.4" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#chat-gateways-ah)"/><text x="462" y="204" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="462" dy="0">offline</tspan></text><text x="360" y="262" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">store first, then deliver; the socket only makes the sync happen sooner</tspan></text></svg><figcaption>Gateways hold sockets and nothing else; a stateless chat service holds the logic; a registry with heartbeats says which gateway holds whom; the store is written before anything is delivered.</figcaption></figure>
+  <p>Split the roles. <strong>Gateways</strong> do nothing but hold connections; a stateless <strong>chat service</strong> behind them holds the logic. Keep gateways dumb on purpose: logic changes every day, and if it lived in the gateways every deploy would drop 10 million connections. Slack's real-time system has the same split, stateful gateway servers holding WebSocket subscriptions in front of stateless admin servers, with channels assigned to channel servers by consistent hashing.</p>
+  <p>Now Alice is on gateway 1 and Bob on gateway 2. Alice's message reaches the chat service, which has no idea which of eighty gateways holds Bob. The answer is a <strong>registry</strong>: when a device connects, its gateway writes an entry into a fast in-memory store, bob to gateway 2, with a short TTL that heartbeats keep refreshing. The chat service looks Bob up and hands the message to the right gateway, which writes it to his socket. If the entry is missing or stale nothing breaks: Bob is treated as offline and gets the message when he next connects, which means it needs somewhere to wait.</p>
+</section>
+
+<section id="store-first">
+  <h2>Write it down before you pass it on</h2>
+  <p>So far a message exists only in memory while it travels. A crash mid-delivery loses it, and the brief forbids that. The rule: <strong>store first, then deliver</strong>. The chat service writes each message to a durable store and only then tells Alice "sent". In the same write it stamps the message with the conversation's next sequence number. Order is decided once, by the server, never by the phones' clocks, which disagree by seconds; <a href="../designing-for-scale/05-consistency-and-its-price.html">Consistency and Its Price</a> is the background.</p>
+  <p>The store is write-heavy and always read the same way, so partition by conversation and sort by sequence. A wide-column store fits. Discord's 2017 design is the reference: partition key channel id plus a time bucket, clustering key a Snowflake message id, because a channel can live for years and a single partition for it would grow without bound. Buckets of about ten days kept partitions "comfortably under 100 MB" in their data, and deletes became a tombstone problem they solved by writing only non-null columns and shortening the tombstone lifetime from ten days to two. By 2023 the same model held trillions of messages on 72 ScyllaDB nodes, down from 177 Cassandra nodes, with a Rust data-service layer that coalesces concurrent reads of the same channel so a hot channel does not become unbounded concurrency on one partition. Each of those details is a follow-up answer; have the partition key and the bucket ready.</p>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 200" role="img" aria-label="A conversation as a sequence: the server assigns sequence numbers; each device syncs from the last number it has"><defs><marker id="store-then-deliver-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><text x="70" y="44" text-anchor="start" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="70" dy="0">conversation 88</tspan></text><rect x="70" y="60" width="56" height="36" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="98.0" y="82.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="98.0" dy="0">#38</tspan></text><rect x="136" y="60" width="56" height="36" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="164.0" y="82.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="164.0" dy="0">#39</tspan></text><rect x="202" y="60" width="56" height="36" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="230.0" y="82.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="230.0" dy="0">#40</tspan></text><rect x="268" y="60" width="56" height="36" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="296.0" y="82.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="296.0" dy="0">#41</tspan></text><rect x="334" y="60" width="56" height="36" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="362.0" y="82.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="362.0" dy="0">#42</tspan></text><rect x="400" y="60" width="56" height="36" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="428.0" y="82.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="428.0" dy="0">#43</tspan></text><rect x="466" y="60" width="56" height="36" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="494.0" y="82.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="494.0" dy="0">#44</tspan></text><rect x="532" y="60" width="56" height="36" rx="5" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.6"/><text x="560.0" y="82.32" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="560.0" dy="0">#45</tspan></text><text x="70" y="124" text-anchor="start" font-size="11" style="font-family:var(--mono);fill:var(--text)"><tspan x="70" dy="0">Bob&#x27;s phone: &quot;I have 88 up to #41&quot;</tspan></text><path d="M 300 100 L 300 112 L 346 112 L 346 102" style="fill:none;stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#store-then-deliver-ah)"/><text x="400" y="124" text-anchor="start" font-size="11" style="font-family:var(--mono);fill:var(--text)"><tspan x="400" dy="0">server replies #42 … #45</tspan></text><text x="600" y="56" text-anchor="start" font-size="10" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="600" dy="0">#45 arrives while</tspan><tspan x="600" dy="12.5">Bob is offline:</tspan><tspan x="600" dy="12.5">stored, then pushed</tspan></text><text x="360" y="172" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">the same sync covers a five-second gap, a week offline and a new device; order is decided once, by the server</tspan></text></svg><figcaption>A conversation is a sequence. The server assigns numbers as it stores; each device holds a cursor and syncs everything after it, whether the gap is five seconds or a week.</figcaption></figure>
+</section>
+
+<section id="offline">
+  <h2>Bob is in a tunnel</h2>
+  <p>Bob's phone loses signal. His registry entry expires, so the chat service knows not to try the socket. The message is already safe in the store, and a push notification goes out through Apple's or Google's service to wake his phone (<a href="04-design-a-notification-system.html">chapter 04</a> designs that path). When Bob reconnects, his app says "I have conversation 88 up to #41" and the server replies with everything after it. This <strong>sync by cursor</strong> is one mechanism for a five-second gap, a week offline and a brand-new device. Live delivery is an optimisation; the real protocol is store, then sync, and the open socket only makes the sync happen sooner.</p>
+</section>
+
+<section id="duplicates">
+  <h2>Sent twice, shown once</h2>
+  <p>Alice hits send in a lift. The message reaches the server and is stored, but the "sent" reply is lost. Her app cannot tell, so it retries, and the server now has the same message twice. The fix is the one from <a href="../designing-for-scale/06-async-work-and-queues.html#idempotency">Idempotency in Practice</a>: the app gives every message a unique id before sending and reuses it on every retry; the server recognises an id it has already stored and simply acknowledges again; receiving apps discard duplicates the same way. At-least-once delivery plus idempotent receivers adds up to "exactly once" on the screen. The ticks are plain acknowledgements: one for stored by the server, two for received by the device.</p>
+</section>
+
+<section id="groups-presence">
+  <h2>Groups and presence</h2>
+  <p>A group message is stored once, in the group's conversation. The chat service looks up the members, finds each one's gateway in the registry, and delivers a copy to every device that is online: fan-out on write, as in the feed. It works to a few hundred members. A channel with 100,000 members is the celebrity problem again; there, apps fetch new messages when the channel is opened. Members who are offline cost nothing extra; each syncs from its own cursor when it returns.</p>
+  <p>Presence looks simple and is expensive: every connect and disconnect could update every contact's screen, and with 10 million people coming and going that is a storm of tiny messages. Treat it as ephemeral. Derive "online" from the registry's heartbeats, send updates only to people who have that contact on screen right now, and never store "typing" at all. Slack's presence servers do exactly this: users hashed to presence servers, and clients told about only the subset of users visible on screen. One product, two consistency levels: messages durable and ordered, presence best-effort and seconds stale. Choosing per feature is the consistency lesson in practice.</p>
+</section>
+
+<section id="gateway-dies">
+  <h2>A gateway dies</h2>
+  <p>Gateway 2 crashes and 200,000 sockets drop at once. No message is lost, because everything was stored first, but 200,000 apps now reconnect in the same second and could knock over whichever gateway they land on. The apps reconnect with exponential backoff and jitter (<a href="../designing-for-scale/09-reliability-and-degradation.html#timeouts-retries">Timeouts and Retries</a>), the load balancer spreads them across healthy gateways, each registers its new location, and every app syncs from its cursor. Stateful servers fail loudly: plan for the reconnect storm, and before a deploy drain gateways gently instead of cutting everyone off at once.</p>
+</section>
+
+<section id="decisions">
+  <h2>The finished design</h2>
+  <div class="table-scroll">
+  <table>
+    <thead><tr><th>Question</th><th>Decision</th><th>Because</th></tr></thead>
+    <tbody>
+      <tr><td class="term">Transport?</td><td>WebSockets on dumb gateways</td><td>Server must push; 10 M sockets</td></tr>
+      <tr><td class="term">Routing?</td><td>Registry: user to gateway, TTL by heartbeat</td><td>Connections are stateful</td></tr>
+      <tr><td class="term">Durability?</td><td>Store first, then deliver</td><td>Never lose a message</td></tr>
+      <tr><td class="term">Order and duplicates?</td><td>Server sequence numbers; client message ids</td><td>Clocks and retries lie</td></tr>
+      <tr><td class="term">Storage?</td><td>Wide-column, partition by conversation + time bucket</td><td>Write-heavy, one read pattern, unbounded channels</td></tr>
+      <tr><td class="term">Offline?</td><td>Push to wake, sync by cursor</td><td>One path for every gap</td></tr>
+      <tr><td class="term">Presence?</td><td>Ephemeral, from heartbeats, to viewers only</td><td>A storm otherwise; staleness is fine</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>End-to-end encryption changes what the server can read, not this architecture: it stores and forwards ciphertext, and search moves to the device.</p>
+</section>
+
+<section id="pushback">
+  <h2>What the interviewer will push on</h2>
+  <ul>
+    <li><strong>"Multiple devices per user."</strong> The registry holds a set of gateways per user; delivery fans out to all; each device keeps its own cursor per conversation, so sync is per device.</li>
+    <li><strong>"Read receipts."</strong> A tiny message in the same conversation stream, "read up to #44", stored like any other; cheap because it rides the sequence.</li>
+    <li><strong>"Search."</strong> Out of band: an indexer consumes the message stream and builds a per-user index; never on the chat service's path.</li>
+    <li><strong>"Edit and delete."</strong> Discord's trick: a delete is a write that nulls the author, so there is no read-before-write; clients render it as deleted and the eventual tombstone removes it.</li>
+    <li><strong>"A region goes down."</strong> Gateways are regional; the store is replicated across regions; users reconnect elsewhere and sync. The registry is rebuilt by reconnection, not restored from backup.</li>
+  </ul>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>Why does the number of connections shape this design more than the message rate?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Ten million open sockets need around a hundred stateful machines, and a stateful machine means a registry, a reconnect storm and a draining procedure. The message rate is a write-heavy store, which is routine. See <a href="#numbers">numbers</a>.</p></div></details>
+    </li>
+    <li>
+      <p>What does "store first, then deliver" buy, and what does it cost?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>No message is ever only in memory, so a crash loses nothing, and the server can assign one sequence number per conversation. The cost is a durable write on the path before the sender's acknowledgement. See <a href="#store-first">write it down</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why partition the store by conversation and time bucket rather than by conversation alone?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>A conversation can live for years; one partition for it grows without bound and becomes a hot, slow, GC-heavy partition. Discord bucketed by about ten days to keep partitions under 100 MB. See <a href="#store-first">write it down</a>.</p></div></details>
+    </li>
+    <li>
+      <p>How does a device get everything it missed, whether it was gone for five seconds or a week?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Sync by cursor: it reports the last sequence number it holds per conversation and the server sends everything after it. Live delivery over the socket is the same data arriving sooner. See <a href="#offline">Bob is in a tunnel</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why is presence treated differently from messages?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Every connect could update every contact, a storm at 10 M users, and nobody is harmed by a status that is seconds stale. So it is derived from heartbeats, sent only to viewers, and never stored. See <a href="#groups-presence">groups and presence</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>Connections are the sizing number. Dumb stateful gateways hold them; a stateless service holds the logic; a registry with heartbeats joins the two.</li>
+    <li>Store first, then deliver. The server assigns sequence numbers; devices sync by cursor; client message ids make retries safe.</li>
+    <li>Partition the store by conversation and time bucket; Discord's design is the reference and its tombstone story is the follow-up answer.</li>
+    <li>Two consistency levels in one product: messages durable and ordered, presence ephemeral.</li>
+  </ul>
+  <p>The push notification that woke Bob's phone is its own system, with four channels and providers you do not control. <a href="04-design-a-notification-system.html">Design a Notification System →</a></p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://discord.com/blog/how-discord-stores-billions-of-messages" target="_blank" rel="noopener"><strong>How Discord Stores Billions of Messages</strong></a> — Discord Engineering, 2017. The partition key, the time buckets, the read-before-write rule and the tombstone incident, with the numbers.</li>
+    <li><a href="https://discord.com/blog/how-discord-stores-trillions-of-messages" target="_blank" rel="noopener"><strong>How Discord Stores Trillions of Messages</strong></a> — Discord Engineering, 2023. The move from 177 Cassandra nodes to 72 ScyllaDB nodes, the Rust data services, request coalescing and hot partitions.</li>
+    <li><a href="https://slack.engineering/real-time-messaging/" target="_blank" rel="noopener"><strong>Real-time Messaging</strong></a> — Slack Engineering, 2023. Gateway, channel, admin and presence servers; channels consistent-hashed to hosts; presence sent only for users on screen.</li>
+    <li><a href="https://blog.whatsapp.com/1-million-is-so-2011" target="_blank" rel="noopener"><strong>1 million is so 2011</strong></a> — WhatsApp Engineering, 2012. Over two million TCP connections on one FreeBSD and Erlang server, the known upper bound for sockets per machine.</li>
+    <li><a href="../designing-for-scale/09-reliability-and-degradation.html"><strong>Reliability and Degradation</strong></a> — Field Guides. Backoff with jitter and the cascading failure that a reconnect storm is.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>
