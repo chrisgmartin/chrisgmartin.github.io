@@ -527,6 +527,16 @@
     d.note(30,262,'ship safer Solidity, faster');
   };
   // ===== NEOCLOUD =====
+  B['neocloud/gpu-financing']=function(d){
+    d.title('The contract repays the loan; the hardware is what is left');
+    var cu=d.box(20,70,110,40,'customer\ncontract',{size:10.5,wash:1}),pc=d.box(150,70,100,40,'project\ncompany',{size:10.5}),ln=d.box(280,70,100,40,'lender',{size:11,wash:1});
+    d.connect(cu,pc);d.connect(pc,ln);
+    d.arrow(200,112,200,160,{dash:1});var g=d.box(150,162,100,40,'1,024 GPUs',{size:10.5,red:1});
+    d.arrow(252,186,298,112,{red:1,dash:1,label:'if it fails',lx:300,ly:166});
+    d.text(75,130,'take-or-pay · 36 mo',{size:9.5});d.text(348,130,'70% of cost · 48 mo',{size:9.5});
+    d.note(200,236,'lend the lower of: what the cash flow covers,\nwhat the servers would sell for',{size:9.5});
+    d.note(200,296,'equity loses first · contract is the first collateral',{size:9.5});
+  };
   B['neocloud/compute-futures-marketplaces']=function(d){
     d.title('Buying a GPU-hour before it exists');
     d.timeline(220,40,360,[{t:0.1,l:'today'},{t:0.8,l:'delivery'}]);

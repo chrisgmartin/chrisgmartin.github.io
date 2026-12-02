@@ -110,6 +110,7 @@
         { name: 'TensorDock', folder: 'tensordock' },
         { name: 'Neocloud — History & Future', folder: 'neocloud-history-future' },
         { name: 'Physical Futures Marketplaces', folder: 'compute-futures-marketplaces' },
+        { name: 'GPU Financing — How Clusters Get Paid For', folder: 'gpu-financing' },
         { name: 'The Neocloud Landscape — Comparison', folder: 'neocloud-comparison' }
       ]
     },
