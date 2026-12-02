@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Design Ride Dispatch — System Design Interviews — Whole Systems</title>
+<!-- HEAD:seo -->
+<meta name="description" content="Two million drivers reporting every four seconds and a rider who wants a car in under a minute.">
+<link rel="canonical" href="https://christopherm.xyz/software-engineering/system-design-interviews/06-design-ride-dispatch">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Field Guides">
+<meta property="og:title" content="Design Ride Dispatch — System Design Interviews — Whole Systems">
+<meta property="og:description" content="Two million drivers reporting every four seconds and a rider who wants a car in under a minute.">
+<meta property="og:url" content="https://christopherm.xyz/software-engineering/system-design-interviews/06-design-ride-dispatch">
+<meta property="og:image" content="https://christopherm.xyz/assets/og.png?v=2">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Field Guides — the craft of building real systems, written down.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../assets/favicon.svg?v=27" type="image/svg+xml">
+<link rel="alternate icon" href="../../favicon.ico?v=27" sizes="32x32">
+<link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png?v=27">
+<!-- /HEAD:seo -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous">
+<link rel="stylesheet" href="../../assets/style.css?v=27">
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script defer src="../../assets/script.js?v=27"></script>
+</head>
+<body>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+  <button class="mobile-toc-toggle">☰ Contents</button>
+  <nav>
+    <h2>Sections</h2>
+    <a href="#brief">The brief</a>
+    <a href="#numbers">Numbers</a>
+    <a href="#stream">The location stream</a>
+    <a href="#cells">Space as a key</a>
+    <a href="#index">The live index</a>
+    <a href="#matching">Rank by ETA, offer one at a time</a>
+    <a href="#failures">What goes wrong</a>
+    <a href="#decisions">The finished design</a>
+    <a href="#pushback">What the interviewer will push on</a>
+    <a href="#check">✓ Check yourself</a>
+    <a href="#takeaway">Takeaway</a>
+    <a href="#further-reading">Further reading</a>
+
+    <h2>Navigation</h2>
+    <a href="index.html">↺ All chapters</a>
+    <a href="05-design-a-rate-limiter.html">← Previous: Design a Rate Limiter</a>
+    <a href="07-the-session.html">Next: The Session →</a>
+  </nav>
+</aside>
+
+<main>
+
+<header class="hero">
+  <span class="eyebrow">Section B · Five designs</span>
+  <h1>Design Ride Dispatch</h1>
+  <p class="subtitle">Two million drivers reporting every four seconds and a rider who wants a car in under a minute. Spatial cells, candidate sets, ranking by ETA, and one offer at a time.</p>
+</header>
+
+<section id="brief">
+  <h2>The brief</h2>
+  <p>"Design the dispatch system for a ride-hailing app." Drivers report where they are; a rider asks for a car; the system finds a suitable nearby driver, offers them the trip, and once one accepts, the trip exists. It must find candidates near a point quickly and must never assign one driver to two riders. It should rank candidates by how soon they can arrive, not how close they look. The qualities: a match within a few seconds of the request, a location picture no more than a few seconds stale, and no lost trips. Non-goals today: pricing, pooling, routing turn by turn, fraud.</p>
+  <p>What makes this prompt different is the key. Every other design here partitions by a user, a conversation or an API key. This one partitions by where things are, and the data structure for "near" is the deep dive.</p>
+</section>
+
+<section id="numbers">
+  <h2>Numbers</h2>
+  <p>Assume 2 million drivers online at peak, each reporting a location every four seconds: 500,000 location updates a second, every second, whether or not anyone is riding. Ride requests peak at 50,000 a minute, under 1,000 a second. The ratio is the design: five hundred writes for every request, and each request wants a read over the freshest of those writes. Drivers also hold a connection each, 2 million sockets at peak, which is the gateway problem from <a href="03-design-a-chat-system.html">chat</a> and is solved the same way.</p>
+  <p>A location is small, a driver id, two coordinates and a timestamp, well under 100 bytes. Two million current positions is 200 MB. The whole live picture fits in memory many times over; what does not fit is 500,000 database writes a second, so the live picture does not go to a database.</p>
+</section>
+
+<section id="stream">
+  <h2>The location stream</h2>
+  <p>Driver apps send positions over their socket to a gateway, which publishes them onto a partitioned stream keyed by driver (<a href="../../data-engineering/the-log-and-stream-processing/index.html">The Log and Stream Processing</a> is the deep dive on that log). Two consumers read it. The <strong>live index</strong>, in memory, keeps only the latest position per driver and is what dispatch queries. Everything else, ETA models, surge, trip replay, analytics, reads the stream at its own pace and lands in storage built for it. The live index never writes a database, and the database never sees a location it does not need.</p>
+  <p>Keeping only the latest position is what makes the index cheap: 500,000 updates a second become 500,000 overwrites of 2 million slots, with each driver's entry carrying a timestamp so a stale one can be ignored or expired.</p>
+</section>
+
+<section id="cells">
+  <h2>Space as a key</h2>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 250" role="img" aria-label="A spatial index as cells: nearby drivers are the ones in the rider&#x27;s cell and its neighbours, not a scan of every driver"><defs><marker id="geo-cells-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="40" y="30" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="40" y="66" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="40" y="102" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="40" y="138" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="40" y="174" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="76" y="30" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="76" y="66" width="36" height="36" rx="0" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--border-strong);stroke-width:1"/><rect x="76" y="102" width="36" height="36" rx="0" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--border-strong);stroke-width:1"/><rect x="76" y="138" width="36" height="36" rx="0" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--border-strong);stroke-width:1"/><rect x="76" y="174" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="112" y="30" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="112" y="66" width="36" height="36" rx="0" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--border-strong);stroke-width:1"/><rect x="112" y="102" width="36" height="36" rx="0" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--border-strong);stroke-width:1"/><rect x="112" y="138" width="36" height="36" rx="0" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--border-strong);stroke-width:1"/><rect x="112" y="174" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="148" y="30" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="148" y="66" width="36" height="36" rx="0" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--border-strong);stroke-width:1"/><rect x="148" y="102" width="36" height="36" rx="0" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--border-strong);stroke-width:1"/><rect x="148" y="138" width="36" height="36" rx="0" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--border-strong);stroke-width:1"/><rect x="148" y="174" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="184" y="30" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="184" y="66" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="184" y="102" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="184" y="138" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><rect x="184" y="174" width="36" height="36" rx="0" style="fill:transparent;stroke:var(--border-strong);stroke-width:1"/><circle cx="99.7" cy="59.9" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="156.0" cy="46.5" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="136.2" cy="96.9" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="54.0" cy="121.3" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="50.4" cy="108.6" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="56.0" cy="49.6" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="117.0" cy="176.2" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="65.3" cy="72.4" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="151.9" cy="197.0" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="143.3" cy="102.2" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="211.9" cy="42.0" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="191.7" cy="83.8" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="68.8" cy="54.3" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="97.1" cy="174.4" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="75.1" cy="134.0" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="153.9" cy="98.1" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="138.2" cy="44.8" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="54.3" cy="69.4" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="161.0" cy="107.5" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="98.0" cy="134.7" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="121.9" cy="85.6" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="180.6" cy="154.2" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="86.0" cy="132.8" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="134.3" cy="184.5" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="169.5" cy="83.5" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="212.6" cy="54.3" r="2.6" style="fill:var(--text-muted);stroke:transparent;stroke-width:0"/><circle cx="130.0" cy="120.0" r="5" style="fill:var(--accent);stroke:var(--bg);stroke-width:1.5"/><text x="130" y="232" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="130" dy="0">rider&#x27;s cell + 8 neighbours = 9 keys</tspan></text><text x="300" y="60" text-anchor="start" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="300" dy="0">cell id → set of driver ids</tspan></text><text x="300" y="82" text-anchor="start" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="300" dy="0">8928308280fffff  → {d17, d203, d940}</tspan></text><text x="300" y="100" text-anchor="start" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="300" dy="0">8928308281fffff  → {d55}</tspan></text><text x="300" y="118" text-anchor="start" font-size="10.5" style="font-family:var(--mono);fill:var(--text)"><tspan x="300" dy="0">8928308283fffff  → {}</tspan></text><text x="300" y="150" text-anchor="start" font-size="10.5" style="font-family:var(--sans);fill:var(--text)"><tspan x="300" dy="0">driver moves every 4 s: remove from old cell, add to new, TTL</tspan></text><text x="300" y="170" text-anchor="start" font-size="10.5" style="font-family:var(--sans);fill:var(--text)"><tspan x="300" dy="0">too few found: widen to the next ring, or a coarser resolution</tspan></text><text x="300" y="190" text-anchor="start" font-size="10.5" style="font-family:var(--sans);fill:var(--text)"><tspan x="300" dy="0">the answer is candidates; rank them by ETA, not straight-line distance</tspan></text><text x="300" y="222" text-anchor="start" font-size="10" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="300" dy="0">geohash, S2 and H3 are three ways to name the cells; the shape above is the idea</tspan></text></svg><figcaption>The map cut into cells. "Drivers near here" becomes a lookup of the rider's cell and its neighbours, widened a ring at a time, instead of a scan of two million positions.</figcaption></figure>
+  <p>"Drivers within two kilometres" over a flat list of 2 million positions is a scan per request, and 1,000 scans a second of 2 million entries is a billion comparisons a second. The fix is to give space a key. Cut the map into cells, name each cell, and index drivers by cell: <code>cell → set of driver ids</code>. A request looks up the rider's cell and its neighbours, a handful of keys, and gets a candidate set in microseconds. If too few are found, widen by a ring or step to a coarser cell. Three schemes name the cells:</p>
+  <ul>
+    <li><strong>Geohash</strong> interleaves latitude and longitude bits and writes them in base 32, so a longer string is a smaller cell: six characters is about ±0.61 km of error, seven about ±76 m. A shared prefix means nearby, but the reverse is not guaranteed: two points a metre apart on either side of a cell edge share no prefix, which is why the query always includes the neighbours.</li>
+    <li><strong>S2</strong> (Google) projects the six faces of a cube onto the sphere and subdivides each face in a quadtree down to 30 levels, with leaf cells about a centimetre across. Cells are numbered along a Hilbert curve, so a 64-bit cell id and a range on it cover a region, and the cube avoids the pole and meridian distortions of a lat-long grid.</li>
+    <li><strong>H3</strong> (Uber) uses hexagons on an icosahedron, 122 base cells and 16 resolutions, each finer resolution one seventh the area of the coarser. Hexagons were chosen because every neighbour is at the same distance from a cell's centre, where squares have two kinds of neighbour. Uber uses H3 to measure supply and demand per cell for surge pricing, and the same cells serve dispatch.</li>
+  </ul>
+  <p>In the room, draw the grid, say "cell plus neighbours", and name one scheme with one number. The shape is the idea; the scheme is a parameter.</p>
+</section>
+
+<section id="index">
+  <h2>The live index</h2>
+  <p>The index is a set of driver ids per cell plus the latest position per driver, held in memory by dispatch workers. Partition it by region: a city's cells live on a few workers, assigned by consistent hashing of the cell id so a worker can be added without remapping the world (<a href="../designing-for-scale/04-scaling-the-database.html#consistent-hashing">Consistent Hashing</a>). A location update is routed by cell to the worker that owns it; when a driver crosses a cell boundary the update removes them from the old cell's set and adds them to the new one, and entries carry a timestamp so a driver whose phone went silent drops out after a couple of missed reports. Uber's 2015 talk describes dispatch workers sharded this way, with a gossip-based membership protocol so the fleet of workers can grow and shrink.</p>
+  <p>Because the index is derived from the stream, a worker that dies is not a data loss. A replacement takes over its cells and is complete within one reporting interval, because every driver reports again within four seconds. Say that aloud; it is the durability argument for keeping the live picture in memory at all.</p>
+</section>
+
+<section id="matching">
+  <h2>Rank by ETA, offer one at a time</h2>
+  <figure class="fig"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 250" role="img" aria-label="Dispatch from request to trip: candidates from the index, ranked by ETA, one offer at a time with a timeout, then a durable trip"><defs><marker id="dispatch-flow-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker></defs><rect x="16" y="96" width="90" height="48" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="61.0" y="116" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="61.0" dy="0">rider</tspan></text><text x="61.0" y="132" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="61.0" dy="0">requests</tspan></text><rect x="136" y="96" width="110" height="48" rx="5" style="fill:color-mix(in srgb, var(--secondary) 14%, transparent);stroke:var(--secondary);stroke-width:1.2"/><text x="191.0" y="116" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="191.0" dy="0">dispatch</tspan></text><text x="191.0" y="132" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="191.0" dy="0">owns the city cell</tspan></text><line x1="110.0" y1="120.0" x2="131.0" y2="120.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#dispatch-flow-ah)"/><rect x="286" y="36" width="130" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="351.0" y="56" text-anchor="middle" font-size="11.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="351.0" dy="0">geo index</tspan></text><text x="351.0" y="72" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="351.0" dy="0">in memory, by cell</tspan></text><rect x="286" y="96" width="130" height="48" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="351.0" y="116" text-anchor="middle" font-size="11.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="351.0" dy="0">rank by ETA</tspan></text><text x="351.0" y="132" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="351.0" dy="0">road time, not metres</tspan></text><rect x="286" y="164" width="130" height="48" rx="5" style="fill:color-mix(in srgb, var(--accent) 10%, transparent);stroke:var(--accent);stroke-width:1.6"/><text x="351.0" y="184" text-anchor="middle" font-size="11.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="351.0" dy="0">offer to driver</tspan></text><text x="351.0" y="200" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="351.0" dy="0">hold 15 s, then next</tspan></text><line x1="249.7" y1="96.5" x2="296.4" y2="77.9" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#dispatch-flow-ah)"/><text x="236" y="64" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="236" dy="0">1 candidates</tspan></text><line x1="250.0" y1="120.0" x2="281.0" y2="120.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#dispatch-flow-ah)"/><text x="265.5" y="124.0" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="265.5" dy="0">2</tspan></text><line x1="249.7" y1="144.9" x2="289.9" y2="162.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#dispatch-flow-ah)"/><text x="236" y="180" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="236" dy="0">3</tspan></text><rect x="466" y="96" width="120" height="48" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="526.0" y="116" text-anchor="middle" font-size="12" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="526.0" dy="0">trip store</tspan></text><text x="526.0" y="132" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="526.0" dy="0">durable, the truth</tspan></text><line x1="416.5" y1="162.6" x2="461.3" y2="145.1" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#dispatch-flow-ah)"/><text x="444" y="150" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="444" dy="0">accept</tspan></text><rect x="626" y="164" width="80" height="48" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="666.0" y="185.01" text-anchor="middle" font-size="11.5" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="666.0" dy="0">driver</tspan><tspan x="666.0" dy="14.38">app</tspan></text><line x1="420.0" y1="188.0" x2="621.0" y2="188.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#dispatch-flow-ah)"/><text x="520.5" y="176" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="520.5" dy="0">push</tspan></text><rect x="466" y="36" width="120" height="40" rx="5" style="fill:var(--bg);stroke:var(--border-strong);stroke-width:1.2"/><text x="526.0" y="56" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text);font-weight:600"><tspan x="526.0" dy="0">location stream</tspan></text><text x="526.0" y="72" text-anchor="middle" font-size="11" style="font-family:var(--sans);fill:var(--text-muted)"><tspan x="526.0" dy="0">2 M drivers × 1/4 s</tspan></text><line x1="462.0" y1="56.0" x2="421.0" y2="56.0" style="stroke:var(--text-muted);stroke-width:1.2" marker-end="url(#dispatch-flow-ah)"/><text x="441.5" y="46" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round"><tspan x="441.5" dy="0">500k/s</tspan></text><text x="360" y="238" text-anchor="middle" font-size="10.5" style="font-family:var(--sans);fill:var(--text-muted);font-style:italic"><tspan x="360" dy="0">one driver is offered one request at a time: a lease with a timeout, released on decline or expiry</tspan></text></svg><figcaption>A request becomes candidates from the index, ranked by estimated arrival, then one offer at a time with a timeout; an acceptance writes the trip, which is the durable truth.</figcaption></figure>
+  <p>The candidate set is a set, not an answer. The nearest driver as the crow flies may be across a river with no bridge. Rank candidates by <strong>estimated time of arrival</strong> over the road network, computed by an ETA service in one batched call for the ten or twenty candidates. The top candidate gets the offer.</p>
+  <p>An offer is a <strong>lease</strong>: the driver is marked held for this request for, say, fifteen seconds, and is not offered to anyone else while held. Accept converts the hold to a trip; decline or timeout releases it and the next candidate is offered. The hold must be atomic: two dispatch requests racing for the same driver must see one win. Because each driver's entry lives on exactly one worker, the hold is a local compare-and-set on that worker; if the index were in a shared store it would be the same compare-and-set there. This is the one place the brief's "never two riders for one driver" is enforced, so name it explicitly.</p>
+  <p>Accepting writes the <strong>trip</strong> to a durable store before either app is told: a state machine from requested to offered, accepted, in progress, completed, keyed by trip id and indexed by rider and driver. The trip is the truth; the index is the convenience. Trip events go to a stream for billing and analytics, the outbox pattern from <a href="../designing-for-scale/06-async-work-and-queues.html#outbox">The Dual-Write Problem</a> keeping the write and the event together.</p>
+</section>
+
+<section id="failures">
+  <h2>What goes wrong</h2>
+  <ul>
+    <li><strong>No driver accepts.</strong> Widen the search, then raise what is offered; after a bound, tell the rider. The request has a deadline, and dispatch should report rather than retry forever.</li>
+    <li><strong>A driver's position is stale.</strong> Every entry has a timestamp; candidates older than two intervals are skipped; the entry expires after a few more. A driver in a tunnel disappears from the index and reappears when they report.</li>
+    <li><strong>A dispatch worker dies mid-offer.</strong> The hold dies with it, which is safe: the request is retried from the trip store's "requested" state and the driver is simply offered again or passed over. The lease's timeout bounds the damage of the stale hold in the other direction.</li>
+    <li><strong>The ETA service is slow.</strong> Fall back to straight-line distance for ranking, with a worse match, rather than making the rider wait; <a href="../designing-for-scale/09-reliability-and-degradation.html#degradation">graceful degradation</a>.</li>
+    <li><strong>A stadium empties.</strong> One cell has 5,000 requests and 50 drivers. The index handles it; dispatch becomes an assignment problem rather than a greedy one, and surge pricing per cell, which H3 was built for, changes the supply. Say the problem has moved from engineering to marketplace design.</li>
+  </ul>
+</section>
+
+<section id="decisions">
+  <h2>The finished design</h2>
+  <div class="table-scroll">
+  <table>
+    <thead><tr><th>Question</th><th>Decision</th><th>Because</th></tr></thead>
+    <tbody>
+      <tr><td class="term">Where do 500k locations/s go?</td><td>A stream; the live index keeps only the latest per driver</td><td>No database takes that; only the latest matters for dispatch</td></tr>
+      <tr><td class="term">How is "near" answered?</td><td>Cells; query the rider's cell and neighbours</td><td>A lookup of nine keys, not a scan of 2 M</td></tr>
+      <tr><td class="term">Where does the index live?</td><td>In memory, sharded by cell with consistent hashing</td><td>Fits in 200 MB; rebuilt from the stream in 4 s</td></tr>
+      <tr><td class="term">Which driver?</td><td>Rank by ETA over roads, one batched call</td><td>Distance lies; rivers exist</td></tr>
+      <tr><td class="term">One driver, one rider?</td><td>A lease with a timeout, compare-and-set on the owning worker</td><td>The only place the invariant is enforced</td></tr>
+      <tr><td class="term">What is durable?</td><td>The trip, written before anyone is told; events via outbox</td><td>Index is derived; trip is the truth</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section id="pushback">
+  <h2>What the interviewer will push on</h2>
+  <ul>
+    <li><strong>"Why not PostGIS or a geo index in Redis?"</strong> Fine at a city's scale, and worth saying so. At 500,000 writes a second the database is the bottleneck, and the in-memory index with the stream behind it is the same idea without the write ceiling.</li>
+    <li><strong>"Match many riders at once."</strong> Batch requests for a few hundred milliseconds per region and solve an assignment of riders to drivers instead of greedy first-come; better total ETA, slightly later first offer. Name it, do not design it.</li>
+    <li><strong>"Airports."</strong> A queue per pickup zone instead of a geo search: drivers join in order; the cell is the key for membership, the queue for fairness.</li>
+    <li><strong>"Surge."</strong> Supply and demand counted per cell from the same index and request stream, published as a multiplier per cell; H3's hexagons were built for this because neighbours are equidistant.</li>
+    <li><strong>"GPS spoofing."</strong> Out of scope, but the stream makes it detectable: a driver whose positions jump faster than a car can move is a consumer's finding, not the index's problem.</li>
+  </ul>
+</section>
+
+<section id="check">
+  <h2>✓ Check yourself</h2>
+  <p>Answer from memory before opening each one.</p>
+  <ol>
+    <li>
+      <p>What is the ratio that decides this design, and what does it rule out?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Five hundred location writes for every ride request, 500,000 a second at peak. It rules out writing locations to a database; the live picture lives in memory, fed by a stream. See <a href="#numbers">numbers</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why does a cell lookup always include the neighbours?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Two points a metre apart on either side of a cell edge are in different cells, and with geohash may share no prefix at all. The rider's cell plus its ring covers the edge cases. See <a href="#cells">space as a key</a>.</p></div></details>
+    </li>
+    <li>
+      <p>A dispatch worker holding part of the index dies. What is lost?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Nothing durable. The index is derived from the stream, and every driver reports again within four seconds, so a replacement worker is complete within one interval. Trips are in their own store. See <a href="#index">the live index</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Where is "one driver, one rider" enforced, and how?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>In the offer: a lease with a timeout, taken by compare-and-set on the worker that owns the driver's entry, so racing requests see one winner. See <a href="#matching">rank by ETA</a>.</p></div></details>
+    </li>
+    <li>
+      <p>Why rank by ETA rather than by distance, and what happens when the ETA service is slow?</p>
+      <details class="reveal"><summary>Show answer</summary><div class="reveal-body"><p>Straight-line distance ignores roads and rivers; ETA is what the rider experiences. If the ETA service is slow, fall back to distance for a worse match rather than a late one. See <a href="#matching">rank by ETA</a> and <a href="#failures">what goes wrong</a>.</p></div></details>
+    </li>
+  </ol>
+</section>
+
+<section id="takeaway">
+  <h2>Takeaway</h2>
+  <ul>
+    <li>Locations are a stream; the live index keeps the latest per driver in memory and is rebuilt from the stream, so it never needs a database.</li>
+    <li>"Near" is a key: cells plus neighbours, widened ring by ring. Geohash, S2 and H3 are three namings of the same idea.</li>
+    <li>Candidates are ranked by ETA over roads, and the driver is held by a lease with a timeout, the one place the invariant lives.</li>
+    <li>The trip is the durable truth, written before anyone is told, with its events through an outbox.</li>
+  </ul>
+  <p>Five designs, one method. What remains is the room itself: the minutes, the follow-ups and the ways candidates lose. <a href="07-the-session.html">The Session →</a></p>
+</section>
+
+<section id="further-reading">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://www.uber.com/blog/h3/" target="_blank" rel="noopener"><strong>H3: Uber's Hexagonal Hierarchical Spatial Index</strong></a> — Isaac Brodsky, Uber Engineering, 2018. Why hexagons, the 122 base cells and 16 resolutions, and the supply-and-demand use that motivated it.</li>
+    <li><a href="https://s2geometry.io/devguide/s2cell_hierarchy" target="_blank" rel="noopener"><strong>S2 Cell Hierarchy</strong></a> — S2 Geometry documentation. The cube projection, 30 levels, Hilbert curve ordering and the 64-bit cell id.</li>
+    <li><a href="https://en.wikipedia.org/wiki/Geohash" target="_blank" rel="noopener"><strong>Geohash</strong></a> — Wikipedia. The base-32 encoding, the precision table and the shared-prefix caveat at cell boundaries.</li>
+    <li><a href="https://www.infoq.com/presentations/uber-market-platform/" target="_blank" rel="noopener"><strong>Scaling Uber's Real-time Market Platform</strong></a> — Matt Ranney, QCon talk on InfoQ, 2015. Dispatch, the geospatial index and handling failure in the system this chapter sketches.</li>
+    <li><a href="../designing-for-scale/04-scaling-the-database.html#consistent-hashing"><strong>Consistent Hashing</strong></a> — Field Guides. How the index workers own cells without remapping everything when one joins or leaves.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
+
+</body>
+</html>

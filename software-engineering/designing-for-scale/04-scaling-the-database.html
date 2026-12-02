@@ -41,6 +41,8 @@
     <a href="#write-ceiling">The write ceiling</a>
     <a href="#partitioning">Partitioning and sharding</a>
     <a href="#hot-partitions">Hot partitions</a>
+    <a href="#consistent-hashing">Consistent hashing</a>
+    <a href="#unique-ids">Unique IDs at scale</a>
     <a href="#cross-shard">Costs you inherit</a>
     <a href="#snip">Snip, concretely</a>
     <a href="#check">Check yourself</a>
@@ -151,6 +153,36 @@
   </ul>
 </section>
 
+<section id="consistent-hashing">
+  <h2>Consistent hashing: adding a shard without moving everything</h2>
+  <p><code>shard = hash(key) mod N</code> has a flaw that only shows on the day N changes. Going from four shards to five changes the answer for about four keys in five, so nearly every row moves, and in a cache tier every one of those keys misses at once and the database behind it takes the stampede. The fix is to stop tying placement to N. Hash values run from 0 to 2<sup>32</sup>; join the ends into a ring, hash each server's name onto the ring too, and let a key belong to the first server clockwise from its own hash. Clients find it with a sorted list and a binary search.</p>
+  <p>Now adding a fifth server takes over only the arc just before its position, about a fifth of the keys, and removing one hands its arc to the next server clockwise. Nothing else moves. Two refinements make it usable. Servers land at random positions, so arcs are uneven and one server can own twice another's share; give each server many positions, <strong>virtual nodes</strong>, by hashing <code>A#1, A#2, …</code>, so shares even out and a departing server's keys spread across everyone rather than dumping on one neighbour. Amazon's Dynamo paper gives both reasons, non-uniform distribution and heterogeneous machines, and adds the second refinement: store each key on the first N distinct servers clockwise, its <strong>preference list</strong>, so a dead server's data is already on the next two. Cassandra, DynamoDB-style stores, distributed caches and Slack's channel servers all place data this way; rendezvous and jump hashing reach the same result without a ring.</p>
+  <p>For Snip, the routing tier already holds a directory of shard locations, so the database tier does not need the ring; a directory can move any shard anywhere. Consistent hashing matters where there is no directory: the cache cluster in front of the links table, where losing most of the warm set on a scale-out is the stampede from <a href="03-caching.html#stampede">Caching</a>, and any store that must place keys without asking anyone.</p>
+</section>
+
+<section id="unique-ids">
+  <h2>Unique IDs at scale</h2>
+  <p>With one database an <code>AUTO_INCREMENT</code> column gives every row a name that is small, unique and sorted by creation time. Shard the table and the gift is gone: two shards with their own counters both hand out 1004, and a link, a cache key and a refund can each mean either row. Uniqueness has to hold across the system. There are three ways to get it back, and each keeps a different subset of the counter's properties.</p>
+  <ul>
+    <li><strong>A ticket server.</strong> One small service whose only job is handing out the next number. Flickr's 2010 write-up is the classic: a MySQL table with one row, <code>REPLACE INTO Tickets64 (stub) VALUES ('a')</code> then <code>SELECT LAST_INSERT_ID()</code>, and two such servers, one configured to issue odd numbers and the other even, so either can fail without stopping the site. Uniqueness and time order are back; the cost is a round trip per insert, cut by reserving blocks of ids per application server, which gives up strict ordering across servers and leaves harmless gaps.</li>
+    <li><strong>Random ids.</strong> A version 4 UUID is 122 random bits that any server can mint with nobody to ask. The cost is 128 bits copied into every index and foreign key, and worse, random keys land on random pages of a B-tree, so inserts stop appending at the right-hand edge and start fetching cold pages and splitting them. RFC 9562, which replaced the original UUID RFC in 2024, says so directly: UUIDs without a time order have poor database-index locality, and defines <strong>UUIDv7</strong> to fix it, a 48-bit millisecond timestamp first and 74 random bits after, so new ids sort after old ones and inserts return to the edge of the index.</li>
+    <li><strong>Snowflake ids.</strong> Twitter needed ids under 64 bits, roughly time-sortable, minted at 10,000 a second per process with no coordination. Its Snowflake service packs a 41-bit millisecond timestamp, a 10-bit machine id (1,024 machines) and a 12-bit sequence (4,096 per machine per millisecond) into one number. Two machines never collide because their ids differ; one machine never repeats because of the sequence; and if the clock is set back, the generator refuses to issue ids until time passes the last timestamp it used. Instagram and Discord run the same layout with different bit splits.</li>
+  </ul>
+  <div class="table-scroll">
+  <table>
+    <thead><tr><th>Scheme</th><th>Size</th><th>Time-sorted</th><th>Needs</th></tr></thead>
+    <tbody>
+      <tr><td class="term">Database counter</td><td>64 bits</td><td>Yes</td><td>One database</td></tr>
+      <tr><td class="term">Ticket server, blocks</td><td>64 bits</td><td>Roughly</td><td>A ticket service</td></tr>
+      <tr><td class="term">UUIDv4</td><td>128 bits</td><td>No</td><td>Nothing</td></tr>
+      <tr><td class="term">UUIDv7</td><td>128 bits</td><td>Yes</td><td>A clock</td></tr>
+      <tr><td class="term">Snowflake</td><td>64 bits</td><td>Yes</td><td>Machine ids and a clock</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>Ids leak. Sequential ids tell a competitor your daily volume and let a script walk every record; time-based ids reveal when each thing was created. Snip's short codes are random for exactly this reason (<a href="10-a-worked-design.html#api-schema">the worked design</a>): seven base-62 characters, inserted with a uniqueness constraint, leak nothing and need no counter. For the rows behind them, where sort order and index locality matter and nobody sees the number, a UUIDv7 or a Snowflake-style id is the right default. An unguessable id is never access control; check authorisation on every request regardless.</p>
+</section>
+
 <section id="cross-shard">
   <h2>The costs you inherit</h2>
   <p>Sharding does not make the database faster; it makes each query smaller, as long as the query stays on one shard. The moment it cannot, you pay.</p>
@@ -242,6 +274,10 @@
     <li><a href="https://discord.com/blog/how-discord-stores-billions-of-messages" target="_blank" rel="noopener"><strong>How Discord Stores Billions of Messages</strong></a> — Discord Engineering, 2017. A real-world sharding story: choosing the shard key (channel plus time bucket), keeping queries single-shard, and why that key is the decision you cannot easily undo.</li>
     <li><a href="https://www.postgresql.org/docs/current/warm-standby.html" target="_blank" rel="noopener"><strong>PostgreSQL: Log-Shipping Standby Servers</strong></a> — PostgreSQL documentation. Exact semantics of async, synchronous and replay-lag settings.</li>
     <li><a href="https://www.pgbouncer.org/features.html" target="_blank" rel="noopener"><strong>PgBouncer features</strong></a> — PgBouncer documentation. What session, transaction and statement pooling allow and break.</li>
+    <li><a href="https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf" target="_blank" rel="noopener"><strong>Dynamo: Amazon's Highly Available Key-value Store</strong></a> — DeCandia et al., SOSP 2007. Consistent hashing with virtual nodes, preference lists, quorums and hinted handoff; section 4 is the reference for the ring.</li>
+    <li><a href="https://github.com/twitter-archive/snowflake/blob/snowflake-2010/README.mkd" target="_blank" rel="noopener"><strong>Snowflake</strong></a> — Twitter, 2010. The requirements and the 41/10/12 bit layout, with the clock-moved-backwards rule.</li>
+    <li><a href="https://code.flickr.net/2010/02/08/ticket-servers-distributed-unique-primary-keys-on-the-cheap/" target="_blank" rel="noopener"><strong>Ticket Servers: Distributed Unique Primary Keys on the Cheap</strong></a> — Flickr Engineering, 2010. The one-row table, REPLACE INTO, and the odd/even pair.</li>
+    <li><a href="https://www.rfc-editor.org/rfc/rfc9562.html" target="_blank" rel="noopener"><strong>RFC 9562: Universally Unique IDentifiers</strong></a> — IETF, 2024. UUIDv7's layout and the index-locality argument for time-ordered ids.</li>
   </ul>
 </section>
 
